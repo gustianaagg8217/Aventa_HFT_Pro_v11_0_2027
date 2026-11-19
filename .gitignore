@@ -1,0 +1,47 @@
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Local credentials, licenses, and runtime configuration
+.env
+.env.*
+!.env.example
+configs/*.json
+license.json
+hft_session.json
+
+# Local trading state and generated data
+*.db
+*.sqlite
+*.sqlite3
+.ipc/
+cachedir/
+data/
+models/
+logs/
+output/
+
+# Build artifacts
+build/
+dist/
+
+# Generated reports
+LearnByHistory_ML.csv
+LearnByHistory_Result.xlsx
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

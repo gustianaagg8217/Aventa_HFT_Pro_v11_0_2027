@@ -1,11 +1,11 @@
 ================================================================================
-AVENTA HFT PRO 2026 - END USER LICENSE AGREEMENT (EULA)
+AVENTA HFT PRO 2027 - END USER LICENSE AGREEMENT (EULA)
 ================================================================================
 
-Version 9.0
-Release Date: January 2026
+Version 11.0
+Release Year: 2027
 
-Copyright (c) 2026 PT. Aventa AI. All rights reserved.
+Copyright (c) 2027 PT. Aventa AI. All rights reserved.
 
 ================================================================================
 PERJANJIAN LISENSI PENGGUNA AKHIR
@@ -21,7 +21,7 @@ perjanjian lisensi ini. Jika Anda tidak menyetujui, JANGAN lanjutkan instalasi.
 ================================================================================
 
 Ini adalah perjanjian lisensi, bukan perjanjian penjualan. PT. Aventa AI ("Pemilik Lisensi") 
-mempertahankan semua hak, judul, dan kepentingan dalam perangkat lunak Aventa HFT Pro 2026 
+mempertahankan semua hak, judul, dan kepentingan dalam perangkat lunak Aventa HFT Pro 2027
 ("Perangkat Lunak") dan semua salinan yang Anda buat.
 
 Pemilik Lisensi memberikan Anda lisensi terbatas, non-eksklusif, dan tidak dapat ditransfer 
@@ -191,10 +191,10 @@ DENGAN MENGKLIK "SETUJU LANJUTKAN" DAN MELANJUTKAN INSTALASI, ANDA MENGAKUI BAHW
 
 ================================================================================
 
-Terima kasih telah memilih Aventa HFT Pro 2026!
+Terima kasih telah memilih Aventa HFT Pro 2027!
 
-Copyright © 2026 PT. Aventa AI. Semua hak dilindungi.
-Version 9.0 | Release Date: January 2026
+Copyright © 2027 PT. Aventa AI. Semua hak dilindungi.
+Version 11.0 | Release Year: 2027
 
 ================================================================================
 

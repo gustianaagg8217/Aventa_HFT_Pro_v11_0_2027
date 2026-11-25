@@ -1,5 +1,5 @@
 """
-Aventa HFT Pro 2026 - Ultra Low Latency Trading Engine
+Aventa HFT Pro 2027 - Ultra Low Latency Trading Engine
 Advanced High-Frequency Trading System for MetaTrader 5
 Created: December 2025
 """
@@ -188,6 +188,7 @@ class UltraLowLatencyEngine:
         self.config.setdefault('min_velocity_threshold', 0.00001)
         self.config.setdefault('timeframe', 'M5')
         self.config.setdefault('htf_filter_enabled', True)
+        self.config.setdefault('fibonacci_lot_enabled', False)
         self.config.setdefault('htf_timeframe', 'H1')
         self.config.setdefault('htf_fast_ema_period', 20)
         self.config.setdefault('htf_slow_ema_period', 50)
@@ -333,6 +334,7 @@ class UltraLowLatencyEngine:
         self.position_type = None
         self.position_volume = 0.0
         self.position_price = 0.0
+        self._fibonacci_lot_entry_count = 0
         self._startup_position_tickets = set()
         self._startup_positions_captured = False
         self._tracked_owned_positions = {}
@@ -347,6 +349,7 @@ class UltraLowLatencyEngine:
             'last_reversal_time': 0.0,
             'daily_reversal_limit': 5  # Max reversals per day
         }
+        self._reversal_day = time.strftime('%Y-%m-%d', time.localtime())
         
         # ========================================
         # STEP 8: Threading
@@ -370,6 +373,21 @@ class UltraLowLatencyEngine:
                 os.path.dirname(__file__), 'data',
                 f"risk_pause_{self.config.get('magic_number', 2026002)}_{safe_symbol}.json",
             )
+        safe_symbol = ''.join(character if character.isalnum() else '_' for character in self.symbol)
+        self._fibonacci_lot_state_path = self.config.get('fibonacci_lot_state_path') or os.path.join(
+            os.path.dirname(__file__), 'data',
+            f"fibonacci_lot_{self.config.get('magic_number', 2026002)}_{safe_symbol}.json",
+        )
+        try:
+            if os.path.exists(self._fibonacci_lot_state_path):
+                with open(self._fibonacci_lot_state_path, 'r', encoding='utf-8') as state_file:
+                    fibonacci_state = json.load(state_file)
+                entry_count = fibonacci_state.get('entry_count', 0)
+                if isinstance(entry_count, bool) or not isinstance(entry_count, int) or entry_count < 0:
+                    raise ValueError("entry_count must be a non-negative integer")
+                self._fibonacci_lot_entry_count = entry_count
+        except Exception as exc:
+            logger.warning("[Fibonacci Lot] Could not restore entry sequence: %s", exc)
         try:
             if os.path.exists(self._risk_state_path):
                 with open(self._risk_state_path, 'r', encoding='utf-8') as state_file:
@@ -432,6 +450,10 @@ class UltraLowLatencyEngine:
         self.bot_balance = self.bot_initial_balance
         self.bot_equity = self.bot_initial_balance
         self.bot_peak_balance = self.bot_initial_balance
+        self.session_started_at = None
+        self.session_start_balance = None
+        self.session_start_floating = 0.0
+        self.session_start_position_ids = set()
         
         self.bot_closed_pnl = 0.0
         self.bot_last_sync_time = time.time()
@@ -980,6 +1002,9 @@ class UltraLowLatencyEngine:
         if volume_step <= 0 or volume_min <= 0 or volume_max < volume_min:
             logger.error("[Aventa Risk] ENTRY BLOCKED | Reason: Invalid broker volume specification")
             return None
+        if self.config.get('fibonacci_lot_enabled', False):
+            requested_volume = float(signal.volume)
+            volume_max = min(volume_max, max(volume_min, requested_volume))
 
         remaining_daily = snapshot['daily_limit'] - snapshot['combined_loss']
         max_trade_risk = snapshot['max_risk_per_trade'] if self.config.get('use_risk_per_trade', True) else float('inf')
@@ -1662,6 +1687,17 @@ class UltraLowLatencyEngine:
 
     def _sync_owned_position_state(self, positions=None):
         """Synchronize the engine's single-direction state from its open positions."""
+        if not self.config.get('fibonacci_lot_enabled', False):
+            if self._fibonacci_lot_entry_count:
+                self._fibonacci_lot_entry_count = 0
+                self._persist_fibonacci_lot_state()
+
+        if self.config.get('dry_run_enabled', False):
+            if self.position_type is None and self._fibonacci_lot_entry_count:
+                self._fibonacci_lot_entry_count = 0
+                self._persist_fibonacci_lot_state()
+            return
+
         if positions is None:
             positions = mt5.positions_get(symbol=self.symbol)
         if positions is None:
@@ -1673,10 +1709,17 @@ class UltraLowLatencyEngine:
             if getattr(position, 'magic', None) == magic
         ]
         if not owned_positions:
+            if self._fibonacci_lot_entry_count:
+                self._fibonacci_lot_entry_count = 0
+                self._persist_fibonacci_lot_state()
             self.position_type = None
             self.position_volume = 0.0
             self.position_price = 0.0
             return
+
+        if self._fibonacci_lot_entry_count < len(owned_positions):
+            self._fibonacci_lot_entry_count = len(owned_positions)
+            self._persist_fibonacci_lot_state()
 
         position_types = {position.type for position in owned_positions}
         if len(position_types) == 1:
@@ -1694,6 +1737,60 @@ class UltraLowLatencyEngine:
             / total_volume
             if total_volume > 0 else 0.0
         )
+
+    @staticmethod
+    def _fibonacci_lot_multiplier(entry_index):
+        """Return the 1, 2, 3, 5... multiplier for a zero-based entry index."""
+        if entry_index <= 0:
+            return 1
+        if entry_index == 1:
+            return 2
+        previous, current = 1, 2
+        for _ in range(2, entry_index + 1):
+            previous, current = current, previous + current
+        return current
+
+    @staticmethod
+    def _fibonacci_adjusted_volume(base_volume, entry_index, maximum_volume):
+        multiplier = UltraLowLatencyEngine._fibonacci_lot_multiplier(entry_index)
+        base_volume = float(base_volume)
+        maximum_volume = float(maximum_volume)
+        if (
+            not math.isfinite(base_volume)
+            or not math.isfinite(maximum_volume)
+            or base_volume <= 0
+            or maximum_volume <= 0
+        ):
+            raise ValueError("Base and maximum lot volumes must be finite and positive")
+        if multiplier > maximum_volume / base_volume:
+            return maximum_volume
+        return min(base_volume * multiplier, maximum_volume)
+
+    def _persist_fibonacci_lot_state(self):
+        try:
+            os.makedirs(os.path.dirname(self._fibonacci_lot_state_path), exist_ok=True)
+            temporary_path = self._fibonacci_lot_state_path + '.tmp'
+            with open(temporary_path, 'w', encoding='utf-8') as state_file:
+                json.dump({'entry_count': self._fibonacci_lot_entry_count}, state_file)
+            os.replace(temporary_path, self._fibonacci_lot_state_path)
+        except Exception as exc:
+            logger.warning("[Fibonacci Lot] Could not persist entry sequence: %s", exc)
+
+    def _record_fibonacci_lot_entry(self):
+        if not self.config.get('fibonacci_lot_enabled', False):
+            return
+        self._fibonacci_lot_entry_count += 1
+        self._persist_fibonacci_lot_state()
+
+    def _reset_fibonacci_lot_state(self):
+        """Reset the Fibonacci entry sequence and simulated position state."""
+        changed = bool(self._fibonacci_lot_entry_count)
+        self._fibonacci_lot_entry_count = 0
+        self.position_type = None
+        self.position_volume = 0.0
+        self.position_price = 0.0
+        if changed:
+            self._persist_fibonacci_lot_state()
 
     def _remember_owned_positions(self, positions):
         if positions is None:
@@ -2932,24 +3029,30 @@ class UltraLowLatencyEngine:
     
     @staticmethod
     def _prepare_reversal_signal(signal: Signal) -> Signal:
-        """Mirror SL/TP when the trade direction flips to keep the same risk window on the opposite side."""
+        """Preserve correct BUY/SELL SL and TP placement during a reversal."""
         if signal is None:
             return None
-        if signal.stop_loss == signal.take_profit:
-            return signal
 
-        reversed_signal = Signal(
-            timestamp=signal.timestamp,
-            signal_type=signal.signal_type,
-            strength=signal.strength,
-            price=signal.price,
-            stop_loss=signal.take_profit,
-            take_profit=signal.stop_loss,
-            volume=signal.volume,
-            reason=signal.reason,
-            microstructure=signal.microstructure,
-        )
-        return reversed_signal
+        price = float(signal.price)
+        stop_loss = float(signal.stop_loss)
+        take_profit = float(signal.take_profit)
+
+        if signal.signal_type == 'BUY':
+            if stop_loss >= price or take_profit <= price:
+                logger.warning(
+                    "Reversal BUY signal had invalid SL/TP placement; keeping original signal values "
+                    "was safer than swapping them"
+                )
+                return None
+        elif signal.signal_type == 'SELL':
+            if stop_loss <= price or take_profit >= price:
+                logger.warning(
+                    "Reversal SELL signal had invalid SL/TP placement; keeping original signal values "
+                    "was safer than swapping them"
+                )
+                return None
+
+        return signal
 
     def handle_reversal_signal(self, new_signal: Signal) -> Optional[bool]:
         """Close this bot's positions and open the opposite signal when enabled."""
@@ -2958,6 +3061,30 @@ class UltraLowLatencyEngine:
 
         if not self.position_type or self.position_type == new_signal.signal_type:
             return None
+
+        now = time.time()
+        today = time.strftime('%Y-%m-%d', time.localtime(now))
+        if getattr(self, '_reversal_day', None) != today:
+            self._reversal_day = today
+            self.reversal_stats['daily_reversals'] = 0
+
+        max_daily_reversals = int(self.config.get('max_daily_reversals', 5) or 0)
+        if max_daily_reversals > 0:
+            if self.reversal_stats['daily_reversals'] >= max_daily_reversals:
+                logger.warning(
+                    "✗ Reversal aborted: daily reversal limit reached "
+                    f"({self.reversal_stats['daily_reversals']}/{max_daily_reversals})"
+                )
+                return False
+
+        cooldown_seconds = float(self.config.get('reversal_cooldown_seconds', 30.0) or 0.0)
+        elapsed = now - float(self.reversal_stats.get('last_reversal_time', 0.0) or 0.0)
+        if cooldown_seconds > 0 and elapsed < cooldown_seconds:
+            remaining = cooldown_seconds - elapsed
+            logger.warning(
+                f"✗ Reversal aborted: cooldown active ({remaining:.1f}s remaining)"
+            )
+            return False
 
         try:
             logger.info(f"🔄 Reversal triggered: {self.position_type} → {new_signal.signal_type}")
@@ -2979,7 +3106,8 @@ class UltraLowLatencyEngine:
                 return None
 
             closed_count = self.close_all_positions(
-                reason=f"Reversal_{self.position_type}_to_{new_signal.signal_type}"
+                reason=f"Reversal_{self.position_type}_to_{new_signal.signal_type}",
+                bypass_startup_protection=True,
             )
             if closed_count != len(positions_to_close):
                 logger.warning(
@@ -3105,7 +3233,7 @@ class UltraLowLatencyEngine:
             # For multi-position support, only verify positions exist (don't block new signals)
             if self.position_type and signal.signal_type != 'CLOSE':
                 # Verify positions still exist in MT5
-                if not self.verify_position_exists():
+                if not self.config.get('dry_run_enabled', False) and not self.verify_position_exists():
                     logger.info(f"🔄 All positions closed (SL/TP hit) - Resetting internal state")
                     self.position_type = None
                     self.position_volume = 0.0
@@ -3152,7 +3280,7 @@ class UltraLowLatencyEngine:
             return False
     
     def get_total_floating_loss(self) -> float:
-        """Calculate gross floating losses across every open account position."""
+        """Return the net floating loss across every open account position."""
         try:
             positions = mt5.positions_get()
             if positions is None:
@@ -3162,13 +3290,14 @@ class UltraLowLatencyEngine:
             if not positions:
                 return 0.0
 
-            total_loss = 0.0
+            total_floating_pnl = 0.0
             for position in positions:
-                floating_pnl = float(position.profit) + float(getattr(position, "swap", 0.0))
-                if floating_pnl < 0:
-                    total_loss += abs(floating_pnl)
+                total_floating_pnl += (
+                    float(position.profit)
+                    + float(getattr(position, "swap", 0.0))
+                )
 
-            return total_loss
+            return max(0.0, -total_floating_pnl)
 
         except Exception as exc:
             logger.error(f"Error calculating floating loss: {exc}")
@@ -3220,7 +3349,7 @@ class UltraLowLatencyEngine:
                 logger.error(f"Error calculating floating profit: {e}")
                 return 0.0
     
-    def close_all_positions(self, reason:  str = "Target reached") -> int:
+    def close_all_positions(self, reason: str = "Target reached", bypass_startup_protection: bool = False) -> int:
         """Close all positions with our magic number"""
         try:
             magic = self.config.get('magic_number', 2026002)
@@ -3239,7 +3368,7 @@ class UltraLowLatencyEngine:
             for position in positions:
                 if position.magic != magic:
                     continue
-                if self._is_startup_position_loss_protected(position):
+                if not bypass_startup_protection and self._is_startup_position_loss_protected(position):
                     logger.warning(
                         "[Aventa Risk] Automatic close skipped for startup position %s: net floating P&L is negative (reason: %s)",
                         position.ticket,
@@ -3263,7 +3392,7 @@ class UltraLowLatencyEngine:
                     "price": price,
                     "deviation": self.config.get('slippage', 10),
                     "magic": self.config.get('magic_number', 2026002),
-                    "comment": "AvHFTPro2026_CLOSE",
+                    "comment": "AvHFTPro2027_CLOSE",
                     "type_time": mt5.ORDER_TIME_GTC,
                     "type_filling": filling_mode,
                 }
@@ -3343,8 +3472,11 @@ class UltraLowLatencyEngine:
                 logger.info(f"   Total Commission: ${total_commission:.2f}")
                 logger.info(f"   NET PROFIT: ${net_profit:.2f} 💰")
                 logger.info(f"   Alasan: {reason}")
-                
-                self._sync_owned_position_state()
+
+                if dry_run_enabled:
+                    self._reset_fibonacci_lot_state()
+                else:
+                    self._sync_owned_position_state()
             
             return closed_count
             
@@ -3608,6 +3740,34 @@ class UltraLowLatencyEngine:
             if symbol_info is None:
                 return False
 
+            if self.config.get('fibonacci_lot_enabled', False):
+                if self.config.get('dry_run_enabled', False):
+                    if self.position_type is None and self._fibonacci_lot_entry_count:
+                        self._fibonacci_lot_entry_count = 0
+                        self._persist_fibonacci_lot_state()
+                else:
+                    positions = mt5.positions_get(symbol=self.symbol)
+                    if positions is None:
+                        logger.error(
+                            "[Fibonacci Lot] Could not verify open positions; entry sequence was not advanced"
+                        )
+                        return False
+                    self._sync_owned_position_state(positions)
+
+                entry_index = self._fibonacci_lot_entry_count
+                multiplier = self._fibonacci_lot_multiplier(entry_index)
+                signal.volume = self._fibonacci_adjusted_volume(
+                    signal.volume,
+                    entry_index,
+                    float(symbol_info.volume_max),
+                )
+                logger.info(
+                    "[Fibonacci Lot] Entry %d uses %dx lot multiplier; requested volume %.4f",
+                    entry_index + 1,
+                    multiplier,
+                    signal.volume,
+                )
+
             risk_managed_volume = None
             if self.config.get('use_risk_management', True):
                 risk_managed_volume = self._prepare_risk_managed_order(order_type, signal, symbol_info)
@@ -3668,7 +3828,7 @@ class UltraLowLatencyEngine:
                 "tp": float(signal.take_profit),  # ✅ ENSURE FLOAT
                 "deviation": self.config.get('slippage', 10),
                 "magic": self.config.get('magic_number', 2026002),
-                "comment": f"AvHFTPro2026_{order_type}",
+                "comment": f"AvHFTPro2027_{order_type}",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": filling_mode,
             }
@@ -3736,6 +3896,7 @@ class UltraLowLatencyEngine:
                 self.position_type = order_type
                 self.position_volume = signal.volume
                 self.position_price = result.price
+                self._record_fibonacci_lot_entry()
                 
                 # PPO initialization
                 if self.ppo_agent:
@@ -3840,6 +4001,7 @@ class UltraLowLatencyEngine:
                 self.position_type = order_type
                 self.position_volume = float(getattr(result, 'volume', 0.0) or validated_volume)
                 self.position_price = result.price
+                self._record_fibonacci_lot_entry()
                 if not fill_verified:
                     logger.critical("[Aventa Risk] Entry was filled but risk reconciliation failed; automatic entries paused")
                 
@@ -3962,7 +4124,10 @@ class UltraLowLatencyEngine:
             positions = mt5.positions_get(symbol=self.symbol)
             
             if positions is None or len(positions) == 0:
-                self.position_type = None
+                if self.config.get('dry_run_enabled', False):
+                    self._reset_fibonacci_lot_state()
+                else:
+                    self.position_type = None
                 return False
             
             # Select an eligible owned position without taking a startup loss automatically.
@@ -4002,7 +4167,7 @@ class UltraLowLatencyEngine:
                 "price": price,
                 "deviation": self.config.get('slippage', 10),
                 "magic": self.config.get('magic_number', 2026002),
-                "comment": "AvHFTPro2026_CLOSE",
+                "comment": "AvHFTPro2027_CLOSE",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": filling_mode,
             }
@@ -4030,6 +4195,9 @@ class UltraLowLatencyEngine:
             if result.retcode == mt5.TRADE_RETCODE_DONE:
                 self._forget_tracked_position(position)
                 profit = position.profit
+
+                if dry_run_enabled:
+                    self._reset_fibonacci_lot_state()
                 
                 # Record ML evaluation outcome
                 if self.ml_predictor and hasattr(self.ml_predictor, 'evaluator'):
@@ -4222,7 +4390,7 @@ class UltraLowLatencyEngine:
                                     f"Profit (NET): ${floating_profit:.2f} | "
                                     f"Daily PnL: {daily_pnl_label} | "
                                     f"Commission: ${total_commission:.2f} | "
-                                    f"Rugi: ${floating_loss:.2f}/${max_floating:.2f}")  # ← FIXED!
+                                    f"Rugi (NET): ${floating_loss:.2f}/${max_floating:.2f}")
                         
                         # ✅ NEW: Check Daily Target Profit FIRST (higher priority)
                         if daily_target_profit > 0 and daily_pnl is not None and daily_pnl >= daily_target_profit:
@@ -4544,16 +4712,65 @@ class UltraLowLatencyEngine:
                 logger.error(f"Execution loop error: {e}")
                 time.sleep(0.1)
     
+    def _capture_session_baseline(self):
+        account = mt5.account_info()
+        positions = mt5.positions_get(symbol=self.symbol)
+        if account is None or positions is None:
+            logger.error(
+                "Could not capture session baseline for %s (account=%s, positions=%s): %s",
+                self.symbol,
+                account is not None,
+                positions is not None,
+                mt5.last_error(),
+            )
+            self.session_started_at = None
+            self.session_start_balance = None
+            self.session_start_floating = 0.0
+            self.session_start_position_ids = set()
+            return
+
+        magic = int(self.config.get('magic_number', 2026002))
+        owned_positions = [
+            position for position in positions
+            if getattr(position, 'magic', None) == magic
+            and getattr(position, 'symbol', None) == self.symbol
+        ]
+        position_ids = set()
+        for position in owned_positions:
+            position_id = getattr(position, 'identifier', None)
+            if position_id is None:
+                position_id = getattr(position, 'ticket', None)
+            if position_id is not None:
+                position_ids.add(position_id)
+
+        self.session_start_balance = float(account.balance)
+        self.session_start_floating = sum(
+            float(getattr(position, 'profit', 0.0) or 0.0)
+            + float(getattr(position, 'swap', 0.0) or 0.0)
+            for position in owned_positions
+        )
+        self.session_start_position_ids = position_ids
+        self.session_started_at = datetime.now(timezone.utc)
+        self.bot_initial_balance = self.session_start_balance
+        logger.info(
+            "Session baseline captured for %s (Magic %s): balance $%.2f, bot floating $%.2f",
+            self.symbol,
+            magic,
+            self.session_start_balance,
+            self.session_start_floating,
+        )
+
     def start(self, progress_callback=None):
         """Start HFT engine"""
         logger.info("=" * 60)
-        logger.info("Mesin Aventa HFT Pro 2026 siap tempur!")
+        logger.info("Mesin Aventa HFT Pro 2027 siap tempur!")
         logger.info("=" * 60)
         
         if not self.initialize(progress_callback=progress_callback):
             logger.error("Failed to initialize")
             return False
         
+        self._capture_session_baseline()
         self.is_running = True
         self._report_startup_progress(
             progress_callback,
@@ -4842,6 +5059,67 @@ class UltraLowLatencyEngine:
             if p.magic == magic:
                 floating += float(p.profit) + float(getattr(p, 'swap', 0.0))
         return floating
+
+    @cache_with_ttl(ttl_seconds=2.0)
+    def get_session_profit_snapshot(self):
+        """Return realized and net P&L attributed to this bot since its last start."""
+        if self.session_started_at is None or self.session_start_balance is None:
+            return None
+
+        now = datetime.now(timezone.utc)
+        deals = mt5.history_deals_get(
+            self.session_started_at,
+            now,
+            group=self.symbol,
+        )
+        if deals is None:
+            raise RuntimeError(
+                f"MT5 deal history unavailable: {mt5.last_error()}"
+            )
+
+        positions = mt5.positions_get(symbol=self.symbol)
+        if positions is None:
+            raise RuntimeError(
+                f"MT5 positions unavailable: {mt5.last_error()}"
+            )
+
+        account = mt5.account_info()
+        if account is None:
+            raise RuntimeError(
+                f"MT5 account information unavailable: {mt5.last_error()}"
+            )
+
+        magic = int(self.config.get('magic_number', 2026002))
+        from aventa_risk_history import owned_deal_cashflow
+
+        realized_pnl = owned_deal_cashflow(
+            deals,
+            magic,
+            self.symbol,
+            known_position_ids=self.session_start_position_ids,
+        )
+        current_floating = sum(
+            float(getattr(position, 'profit', 0.0) or 0.0)
+            + float(getattr(position, 'swap', 0.0) or 0.0)
+            for position in positions
+            if getattr(position, 'magic', None) == magic
+            and getattr(position, 'symbol', None) == self.symbol
+        )
+        net_pnl = (
+            realized_pnl
+            + current_floating
+            - self.session_start_floating
+        )
+        balance_change = float(account.balance) - self.session_start_balance
+        equity_change = float(account.equity) - self.session_start_balance
+        return {
+            'start_balance': self.session_start_balance,
+            'started_at': self.session_started_at,
+            'balance_change': balance_change,
+            'equity_change': equity_change,
+            'realized_pnl': realized_pnl,
+            'net_pnl': net_pnl,
+        }
 
     @cache_with_ttl(ttl_seconds=0.5)  # Cache 500ms
     def get_today_closed_pnl(self):

@@ -6,6 +6,15 @@ from PyInstaller.utils.hooks import collect_all
 datas = []
 binaries = []
 hiddenimports = []
+hiddenimports += [
+    'fetch_economic_calendar',
+    'trend_engine',
+    'momentum_engine',
+    'scalping_engine',
+    'breakout_engine',
+    'mean_reversion_engine',
+    'ai_adaptive_engine',
+]
 datas += collect_data_files('xgboost')
 binaries += collect_dynamic_libs('xgboost')
 tmp_ret = collect_all('MetaTrader5')
@@ -38,9 +47,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='Aventa_HFT_Pro_v11_0_2027',
     debug=False,
     bootloader_ignore_signals=False,
@@ -55,4 +63,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['assets\\aventa.ico'],
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='Aventa_HFT_Pro_v11_0_2027',
 )

@@ -23,6 +23,9 @@ class SlowEngine:
         self.finished.set()
         return 0
 
+    def get_session_profit_snapshot(self):
+        return None
+
 
 def _performance_gui(engine):
     gui = SimpleNamespace(

@@ -100,7 +100,11 @@ def main():
     parser.add_argument("--output")
     args = parser.parse_args()
 
-    app_dir = os.path.dirname(os.path.abspath(__file__))
+    app_dir = os.path.dirname(
+        os.path.abspath(
+            sys.executable if getattr(sys, "frozen", False) else __file__
+        )
+    )
     data_dir = os.path.join(app_dir, "data")
     os.makedirs(data_dir, exist_ok=True)
 

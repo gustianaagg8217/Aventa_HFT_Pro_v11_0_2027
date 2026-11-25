@@ -1,0 +1,22 @@
+PETUNJUK SEBELUM INSTALASI
+AVENTA HFT PRO v11.0 2027
+============================================================
+
+Periksa hal-hal berikut sebelum melanjutkan instalasi:
+
+1. Pastikan komputer menggunakan Windows 10 atau lebih baru versi 64-bit.
+2. Sediakan ruang penyimpanan yang cukup untuk aplikasi dan data yang dibuat
+   saat aplikasi digunakan.
+3. Pasang MetaTrader 5 secara terpisah, lalu pastikan Anda dapat masuk ke akun
+   demo. Koneksi ke MetaTrader 5 diperlukan untuk fitur trading.
+4. Siapkan kode lisensi yang valid. Aplikasi dapat meminta aktivasi saat
+   pertama kali dijalankan.
+5. Tutup aplikasi Aventa HFT Pro yang sedang berjalan sebelum memasang atau
+   memperbarui aplikasi.
+6. Jika Anda memperbarui instalasi lama, buat salinan cadangan konfigurasi dan
+   data penting terlebih dahulu.
+7. Unduh installer hanya dari sumber resmi yang Anda percayai. Jangan menonaktifkan
+   perlindungan antivirus atau keamanan Windows untuk menjalankan installer.
+
+Dengan melanjutkan instalasi, Anda menyatakan telah membaca dan menyetujui
+ketentuan pada LICENSE.txt.

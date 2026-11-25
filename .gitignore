@@ -35,6 +35,8 @@ output/
 # Build artifacts
 build/
 dist/
+.build_number
+build_info.py
 
 # Generated reports
 LearnByHistory_ML.csv

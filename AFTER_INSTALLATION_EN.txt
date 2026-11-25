@@ -1,0 +1,23 @@
+INSTRUCTIONS AFTER INSTALLATION
+AVENTA HFT PRO v11.0 2027
+============================================================
+
+After installation:
+
+1. Launch Aventa HFT Pro using the available shortcut or from its installation
+   folder.
+2. If prompted, enter a valid license code to activate the application.
+3. Open MetaTrader 5 and sign in to a demo account first. Make sure the
+   terminal and the symbols you intend to use are available.
+4. Configure your bots, symbols, timeframes, volume, risk limits, and other
+   parameters. Review all settings before starting a bot.
+5. Test the application using a demo account or Dry Run mode before using a live
+   account. Trading involves a risk of financial loss; the application does
+   not guarantee profits.
+6. For Telegram notifications, use your own API credentials. Keep your
+   credentials secure and do not share them.
+7. If the application cannot connect to MetaTrader 5, make sure the terminal
+   is running, you are signed in, and an internet connection is available.
+
+Do not delete configuration or application data if you still need it. Make
+regular backups.

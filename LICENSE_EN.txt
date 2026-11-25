@@ -1,0 +1,204 @@
+================================================================================
+AVENTA HFT PRO 2027 - END USER LICENSE AGREEMENT (EULA)
+================================================================================
+
+Version 11.0
+Release Year: 2027
+
+Copyright (c) 2027 PT. Aventa AI. All rights reserved.
+
+================================================================================
+END USER LICENSE AGREEMENT
+================================================================================
+
+PLEASE READ THIS LICENSE AGREEMENT CAREFULLY BEFORE USING THIS SOFTWARE.
+
+By continuing with the installation, you agree to all the terms and conditions
+of this license agreement. If you do not agree, DO NOT continue the installation.
+
+================================================================================
+1. GRANT OF LICENSE
+================================================================================
+
+This is a license agreement, not a sale agreement. PT. Aventa AI ("Licensor")
+retains all rights, title, and interest in the Aventa HFT Pro 2027 software
+("Software") and all copies you make.
+
+The Licensor grants you a limited, non-exclusive, non-transferable license to use
+the Software in accordance with the terms of this agreement.
+
+================================================================================
+2. PERMITTED USE
+================================================================================
+
+You may:
+✓ Install and run this Software on your personal computer
+✓ Use the Software for algorithmic trading and backtesting
+✓ Access all built-in indicators and analysis tools
+✓ Export trading results and reports
+✓ Use the Telegram integration (requires valid API credentials)
+✓ Make backup copies of data for recovery purposes
+
+================================================================================
+3. RESTRICTIONS ON USE - STRICTLY PROHIBITED
+================================================================================
+
+You may not distribute, reproduce, or modify this application without written
+permission from PT. Aventa AI.
+
+You MUST NOT:
+✗ Copy, modify, or create derivative works of this Software
+✗ Distribute, sell, or rent the Software to any third party
+✗ Reverse engineer, decompile, or disassemble the Software
+✗ Remove or alter proprietary notices or labels
+✗ Use the Software for illegal trading or market manipulation
+✗ Lease, rent, or lend the Software
+✗ Use the Software on more computers than your license permits
+✗ Share your license with another user
+
+================================================================================
+4. DISCLAIMER OF WARRANTIES
+================================================================================
+
+THIS SOFTWARE IS PROVIDED "AS IS" WITHOUT ANY WARRANTY, WHETHER EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, OR NON-INFRINGEMENT.
+
+The Licensor does not warrant that:
+- The Software will meet your requirements
+- The Software will operate without interruption or errors
+- Any defects in the Software will be corrected
+- Trading results will be consistent or profitable
+
+================================================================================
+5. LIMITATION OF LIABILITY
+================================================================================
+
+IN NO EVENT SHALL PT. AVENTA AI BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
+CONSEQUENTIAL, OR PUNITIVE DAMAGES, INCLUDING LOSS OF PROFITS, DATA, OR USE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+PT. Aventa AI is not responsible for:
+- Loss of data or money resulting from use of the Software
+- Errors in calculations or analysis
+- Internet connection interruptions
+- Failures of your computer hardware
+- Financial losses resulting from trading decisions
+
+================================================================================
+6. TRADING AND INVESTMENT DISCLAIMER
+================================================================================
+
+⚠️ IMPORTANT - READ BEFORE TRADING ⚠️
+
+Trading and investment activities involve substantial financial risk. Past
+performance is NOT a guarantee of future results.
+
+- This Software is designed to ASSIST trading decisions, NOT to guarantee profits
+- Use the Software ONLY with capital you can afford to lose
+- Start with small position sizes and proper risk management
+- Always use a stop loss for every transaction
+- You assume the risk of any losses
+
+PT. Aventa AI IS NOT RESPONSIBLE for:
+- Any trading or investment losses
+- Performance that is worse than expected
+- Strategy failures under particular market conditions
+- Your trading decisions
+
+================================================================================
+7. SYSTEM REQUIREMENTS
+================================================================================
+
+Minimum Requirements:
+- Operating System: Windows 10 or later (64-bit)
+- Processor: Intel i5 or equivalent (2.5 GHz or faster)
+- RAM: 4 GB minimum (8 GB recommended)
+- Disk Space: 500 MB of free disk space
+- Internet Connection: Required for market data and updates
+
+Software Requirements:
+- Python 3.10 or later
+- MetaTrader 5 (installed separately)
+- Visual C++ Redistributable
+
+================================================================================
+8. INSTALLATION AND ACTIVATION
+================================================================================
+
+Installation constitutes acceptance of this license agreement. The Software may
+require activation with valid credentials. You agree to provide accurate
+information during the registration process.
+
+================================================================================
+9. SUPPORT AND UPDATES
+================================================================================
+
+Support and updates may be provided at the Licensor's discretion. Updates may
+require acceptance of revised license terms.
+
+================================================================================
+10. TERMINATION
+================================================================================
+
+This license remains in effect until terminated. Your rights under this license
+will automatically terminate without notice if you fail to comply with any term
+of this agreement.
+
+Upon termination, you must:
+- Stop using the Software
+- Delete all copies from your computer
+- Destroy related documentation
+
+================================================================================
+11. GOVERNING LAW
+================================================================================
+
+This agreement is governed by and construed in accordance with the laws of the
+Republic of Indonesia, without regard to its conflict-of-law principles. Any
+violation of this license agreement may result in legal action under applicable
+laws and regulations in Indonesia.
+
+Exclusive jurisdiction for any claim or arbitration shall lie with the
+competent courts in Indonesia.
+
+================================================================================
+12. ENTIRE AGREEMENT
+================================================================================
+
+This agreement is the entire agreement between you and the Licensor concerning
+the Software and supersedes all prior negotiations, representations, or
+agreements.
+
+If any provision of this agreement is held to be invalid or unenforceable, the
+validity and enforceability of the remaining provisions will not be affected.
+
+================================================================================
+13. SUPPORT CONTACT
+================================================================================
+
+For questions or requests for special permission:
+   Email: support@aventa-ai.com
+   Website: www.aventaai.com
+   Phone: [Support Phone Number]
+
+================================================================================
+
+BY CLICKING "AGREE AND CONTINUE" AND PROCEEDING WITH THE INSTALLATION, YOU
+ACKNOWLEDGE THAT:
+
+✓ You have read and understood this license agreement
+✓ You agree to be bound by all its terms and conditions
+✓ You are legally entitled to enter into this agreement
+✓ You understand the risks of trading and investing
+✓ You are responsible for your own trading decisions
+✓ You will not use the Software for any illegal purpose
+
+================================================================================
+
+Thank you for choosing Aventa HFT Pro 2027!
+
+Copyright © 2027 PT. Aventa AI. All rights reserved.
+Version 11.0 | Release Year: 2027
+
+================================================================================

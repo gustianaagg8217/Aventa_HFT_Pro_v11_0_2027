@@ -43,6 +43,7 @@ class ConfigManager:
         'htf_fast_ema_period': 20,
         'htf_slow_ema_period': 50,
         'default_volume': 0.01,
+        'fibonacci_lot_enabled': False,
         'magic_number': 2026002,
         'use_risk_management': True,
         'capital_usage_percent': 50.0,

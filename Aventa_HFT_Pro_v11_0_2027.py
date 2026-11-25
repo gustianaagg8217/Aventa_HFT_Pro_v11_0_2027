@@ -9,6 +9,12 @@ import threading
 from collections import deque
 from pathlib import Path
 
+if getattr(sys, "frozen", False) and "--aventa-fetch-economic-calendar" in sys.argv:
+    sys.argv.remove("--aventa-fetch-economic-calendar")
+    from fetch_economic_calendar import main as fetch_economic_calendar_main
+
+    raise SystemExit(fetch_economic_calendar_main())
+
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 BOT_MAGIC_NUMBER_BASE = 2026111700
 if getattr(sys, "frozen", False):
@@ -111,6 +117,11 @@ from thread_safety import ThreadSafeGUI, ThreadSafeCallback
 from trade_database import TradeDatabase
 from gui_telegram_integration import get_gui_telegram_integration
 from logging_manager import init_logging, get_logger, log_event
+try:
+    from build_info import BUILD_SERIES, BUILD_TIMESTAMP
+except ImportError:
+    BUILD_SERIES = 0
+    BUILD_TIMESTAMP = "Development build"
 
 # ✅ FIX #1: Initialize comprehensive logging to file with timestamp
 logging_manager = init_logging(log_dir="logs")
@@ -236,6 +247,18 @@ if False:
 TRANSLATIONS = {
     'EN': {
         'title': '🚀 AVENTA HFT PRO v11.0 2027',
+        'language': 'Language',
+        'save_configuration': 'Save Configuration',
+        'load_configuration': 'Load Configuration',
+        'save_config_short': 'Save Config',
+        'load_config_short': 'Load Config',
+        'tab_dashboard': 'Dashboard',
+        'tab_bot_manager': 'Bot Manager',
+        'tab_performance_page': 'Performance',
+        'tab_log_page': 'Log',
+        'tab_system_performance': 'System Performance',
+        'tab_utility': 'Utility',
+        'tab_news_fetch': 'News Fetch',
         'tab_control': '⚙️ C-Panel',
         'tab_performance': '📊 Bot Performance',
         'tab_risk': '🛡️ Risk Engine',
@@ -247,6 +270,8 @@ TRANSLATIONS = {
         'tab_telegram': '📱 Signal Service',
         'tab_about': 'ℹ️ About',
         'about_description': 'Aventa HFT Pro is a low-latency trading platform for automated high-frequency trading, real-time monitoring, Risk Engine, and ML-assisted strategies.',
+        'build_series': 'Build series',
+        'build_datetime': 'Build date/time',
         'about_contact': 'Contact: support@aventa.ai | https://aventa.ai',
         'contact_support_btn': 'Contact Support',
         'about_copyright': '© 2026 Aventa AI. All rights reserved.',
@@ -256,6 +281,18 @@ TRANSLATIONS = {
     },
     'ID': {
         'title': '🚀 AVENTA HFT PRO v11.0 2027',
+        'language': 'Bahasa',
+        'save_configuration': 'Simpan Konfigurasi',
+        'load_configuration': 'Muat Konfigurasi',
+        'save_config_short': 'Simpan Config',
+        'load_config_short': 'Muat Config',
+        'tab_dashboard': 'Dasbor',
+        'tab_bot_manager': 'Pengelola Bot',
+        'tab_performance_page': 'Performa',
+        'tab_log_page': 'Log',
+        'tab_system_performance': 'Performa Sistem',
+        'tab_utility': 'Utilitas',
+        'tab_news_fetch': 'Ambil Berita',
         'tab_control': '⚙️ Panel Kontrol',
         'tab_performance': '📊 Performa',
         'tab_risk': '🛡️ Manajemen Risiko',
@@ -267,6 +304,8 @@ TRANSLATIONS = {
         'tab_telegram': '📱 Layanan Telegram',
         'tab_about': 'ℹ️ Tentang',
         'about_description': 'Aventa HFT Pro adalah platform trading low-latency untuk perdagangan frekuensi tinggi otomatis, pemantauan waktu-nyata, manajemen risiko, dan strategi berbantuan ML.',
+        'build_series': 'Seri build',
+        'build_datetime': 'Tanggal/jam build',
         'about_contact': 'Kontak: support@aventa.ai | https://aventa.ai',
         'contact_support_btn': 'Hubungi Dukungan',
         'about_copyright': '© 2026 Aventa AI. Hak cipta dilindungi.',
@@ -1010,6 +1049,12 @@ class HFTProGUI:
 
         def __init__(self, root):
             self.root = root
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.bind_all(
+                    sequence,
+                    self._on_mousewheel_scroll,
+                    add="+",
+                )
             self.headless_mode = HEADLESS_MODE
 
             # ✅ NEW:  Initialize managers
@@ -1023,6 +1068,7 @@ class HFTProGUI:
             
             # Language setting
             self.current_language = tk.StringVar(value='EN')
+            self.language_display_var = tk.StringVar(value='English')
             
             # Style configuration
             self.style = ttk.Style()
@@ -1086,7 +1132,8 @@ class HFTProGUI:
                 'losses': tk.StringVar(value="0"),
                 'win_rate': tk.StringVar(value="0.00%"),
                 'daily_pnl': tk.StringVar(value="$0.00"),
-                'daily_pnl_idr': tk.StringVar(value="—"),
+                'session_profit_idr': tk.StringVar(value="—"),
+                'net_profit_idr': tk.StringVar(value="—"),
                 'signals': tk.StringVar(value="0"),
                 'position': tk.StringVar(value="None"),
                 'position_vol': tk.StringVar(value="0.00"),
@@ -1133,14 +1180,78 @@ class HFTProGUI:
             # Add protocol handler to save session on close
             self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
+        def _on_mousewheel_scroll(self, event):
+            """Scroll the canvas under the pointer for native mouse-wheel events."""
+            widget = event.widget
+            native_scroll_classes = {
+                "Text",
+                "Treeview",
+                "Listbox",
+                "Spinbox",
+                "TSpinbox",
+                "Combobox",
+                "TCombobox",
+                "Scale",
+                "TScale",
+            }
+            scrollbar_classes = {"Scrollbar", "TScrollbar"}
+            scrollable_classes = {"Canvas", "Text", "Treeview", "Listbox"}
+
+            try:
+                target = None
+                while widget is not None:
+                    widget_class = widget.winfo_class()
+                    if widget_class in native_scroll_classes:
+                        return None
+                    if widget_class == "Canvas":
+                        target = widget
+                        break
+                    if widget_class in scrollbar_classes:
+                        if str(widget.cget("orient")) != "vertical":
+                            return None
+                        parent = widget.master
+                        if parent is not None:
+                            target = next(
+                                (
+                                    child
+                                    for child in parent.winfo_children()
+                                    if child is not widget
+                                    and child.winfo_class() in scrollable_classes
+                                ),
+                                None,
+                            )
+                        break
+                    widget = widget.master
+
+                if target is None:
+                    return None
+
+                button = getattr(event, "num", None)
+                if button == 4:
+                    units = -1
+                elif button == 5:
+                    units = 1
+                else:
+                    delta = float(getattr(event, "delta", 0) or 0)
+                    if delta == 0:
+                        return None
+                    units = -int(delta / 120)
+                    if units == 0:
+                        units = -1 if delta > 0 else 1
+
+                target.yview_scroll(units, "units")
+                return "break"
+            except tk.TclError:
+                return None
+
         def _build_tab_once(self, name, builder):
             if name in self._built_tabs:
                 return
             builder()
             self._built_tabs.add(name)
 
-        def _build_lazy_tab(self, tab_text):
-            tab = self._lazy_tab_builders.get(tab_text)
+        def _build_lazy_tab(self, tab_id):
+            tab = self._lazy_tab_builders.get(tab_id)
             if tab:
                 self._build_tab_once(*tab)
 
@@ -1385,13 +1496,6 @@ class HFTProGUI:
                     pass
 
 
-        def on_language_changed(self, event=None):
-            """Handle language change"""
-            try:
-                self.log_message("Language changed", "INFO")
-            except Exception as e:
-                self.log_message(f"Language change error: {e}", "ERROR")
-
         def setup_logging(self):
             """Setup logging to redirect stdout/stderr to GUI logs tab"""
             try:
@@ -1482,6 +1586,7 @@ class HFTProGUI:
             self.enable_ml_var = tk.BooleanVar(value=False)
             # Dry Run Mode
             self.dry_run_enabled_var = tk.BooleanVar(value=False)
+            self.fibonacci_lot_enabled_var = tk.BooleanVar(value=False)
             # Reversal Feature
             self.enable_reversal_var = tk.BooleanVar(value=False)
             # Commission Configuration (TAMBAHKAN INI)
@@ -1915,7 +2020,7 @@ class HFTProGUI:
             )
         
         def create_gui(self):
-            """Create the Dashboard, Bot Manager, PC Performance, and Log layout."""
+            """Create the Dashboard, Bot Manager, Performance, Hybrid, Log, and About tabs."""
             main_frame = ttk.Frame(self.root, padding=12)
             main_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -1932,6 +2037,25 @@ class HFTProGUI:
                 text="HFT CONTROL CENTER",
                 style='Header.TLabel',
             ).pack(side=tk.RIGHT, padx=8)
+            language_frame = ttk.Frame(header)
+            language_frame.pack(side=tk.RIGHT, padx=(0, 8))
+            self.language_label = ttk.Label(
+                language_frame,
+                text=self.t('language'),
+            )
+            self.language_label.pack(side=tk.LEFT, padx=(0, 6))
+            self.language_combo = ttk.Combobox(
+                language_frame,
+                textvariable=self.language_display_var,
+                values=('English', 'Bahasa'),
+                state='readonly',
+                width=10,
+            )
+            self.language_combo.pack(side=tk.LEFT)
+            self.language_combo.bind(
+                '<<ComboboxSelected>>',
+                self.on_language_changed,
+            )
 
             tab_area = ttk.Frame(main_frame)
             tab_area.pack(fill=tk.BOTH, expand=True)
@@ -1941,13 +2065,13 @@ class HFTProGUI:
             tab_actions.place(relx=1.0, y=0, anchor=tk.NE)
             self.save_config_button = ttk.Button(
                 tab_actions,
-                text="Save Configuration",
+                text=self.t('save_configuration'),
                 command=self.save_config,
             )
             self.save_config_button.pack(side=tk.LEFT, padx=(0, 4), pady=2)
             self.load_config_button = ttk.Button(
                 tab_actions,
-                text="Load Configuration",
+                text=self.t('load_configuration'),
                 command=self.load_config_dialog,
             )
             self.load_config_button._lock_for_active_bot = True
@@ -1956,11 +2080,15 @@ class HFTProGUI:
             self.dashboard_tab = ttk.Frame(self.notebook, padding=12)
             self.bot_manager_tab = ttk.Frame(self.notebook, padding=10)
             self.pc_performance_page = ttk.Frame(self.notebook, padding=10)
+            self.hybrid_engine_tab = ttk.Frame(self.notebook, padding=10)
             self.log_tab = ttk.Frame(self.notebook, padding=10)
-            self.notebook.add(self.dashboard_tab, text="Dashboard")
-            self.notebook.add(self.bot_manager_tab, text="Bot Manager")
-            self.notebook.add(self.pc_performance_page, text="Performance")
-            self.notebook.add(self.log_tab, text="Log")
+            self.about_tab = ttk.Frame(self.notebook, padding=10)
+            self.notebook.add(self.dashboard_tab, text=self.t('tab_dashboard'))
+            self.notebook.add(self.bot_manager_tab, text=self.t('tab_bot_manager'))
+            self.notebook.add(self.pc_performance_page, text=self.t('tab_performance_page'))
+            self.notebook.add(self.hybrid_engine_tab, text=self.t('tab_hybrid'))
+            self.notebook.add(self.log_tab, text=self.t('tab_log_page'))
+            self.notebook.add(self.about_tab, text=self.t('tab_about'))
 
             self.bot_listbox = tk.Listbox(self.bot_manager_tab, exportselection=False)
             table_frame = ttk.Frame(self.bot_manager_tab)
@@ -2056,19 +2184,54 @@ class HFTProGUI:
             )
             self.manager_notebook = ttk.Notebook(self.manager_window)
             self.manager_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+            self.manager_bot_actions = ttk.Frame(self.manager_window)
+            self.manager_bot_actions.place(
+                relx=1.0,
+                x=-18,
+                y=12,
+                anchor=tk.NE,
+            )
+            self.manager_start_btn = ttk.Button(
+                self.manager_bot_actions,
+                text="▶ Start Bot",
+                command=self.start_selected_bot,
+                style="Start.TButton",
+                width=12,
+            )
+            self.manager_start_btn.pack(side=tk.LEFT, padx=(0, 4))
+            self.manager_stop_btn = ttk.Button(
+                self.manager_bot_actions,
+                text="⏹ Stop Bot",
+                command=self.stop_selected_bot,
+                style="Stop.TButton",
+                state=tk.DISABLED,
+                width=12,
+            )
+            self.manager_stop_btn.pack(side=tk.LEFT)
+            self.manager_save_config_btn = ttk.Button(
+                self.manager_bot_actions,
+                text=self.t('save_config_short'),
+                command=self.save_config,
+                width=12,
+            )
+            self.manager_save_config_btn.pack(side=tk.LEFT, padx=(4, 0))
+            self.manager_load_config_btn = ttk.Button(
+                self.manager_bot_actions,
+                text=self.t('load_config_short'),
+                command=self.load_config_dialog,
+                width=12,
+            )
+            self.manager_load_config_btn._lock_for_active_bot = True
+            self.manager_load_config_btn.pack(side=tk.LEFT, padx=(4, 0))
 
             self.control_tab = ttk.Frame(self.manager_notebook)
             self.risk_tab = ttk.Frame(self.manager_notebook)
             self.ml_tab = ttk.Frame(self.manager_notebook)
-            self.hybrid_engine_tab = ttk.Frame(self.manager_notebook)
             self.utility_tab = ttk.Frame(self.manager_notebook)
-            self.about_tab = ttk.Frame(self.manager_notebook)
-            self.manager_notebook.add(self.control_tab, text="C-Panel")
-            self.manager_notebook.add(self.risk_tab, text="Risk Engine")
-            self.manager_notebook.add(self.ml_tab, text="ML Models")
-            self.manager_notebook.add(self.hybrid_engine_tab, text="Hybrid $ Engine")
-            self.manager_notebook.add(self.utility_tab, text="Utility")
-            self.manager_notebook.add(self.about_tab, text="About")
+            self.manager_notebook.add(self.control_tab, text=self.t('tab_control'))
+            self.manager_notebook.add(self.risk_tab, text=self.t('tab_risk'))
+            self.manager_notebook.add(self.ml_tab, text=self.t('tab_ml'))
+            self.manager_notebook.add(self.utility_tab, text=self.t('tab_utility'))
 
             self.utility_notebook = ttk.Notebook(self.utility_tab)
             self.utility_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
@@ -2076,28 +2239,28 @@ class HFTProGUI:
             self.strategy_tab = ttk.Frame(self.utility_notebook)
             self.learn_by_history_tab = ttk.Frame(self.utility_notebook)
             self.telegram_tab = ttk.Frame(self.utility_notebook)
-            self.utility_notebook.add(self.news_fetch_tab, text="News Fetch")
-            self.utility_notebook.add(self.strategy_tab, text="Backtest Lab")
-            self.utility_notebook.add(self.learn_by_history_tab, text="Learn by History")
-            self.utility_notebook.add(self.telegram_tab, text="Signal Service")
+            self.utility_notebook.add(self.news_fetch_tab, text=self.t('tab_news_fetch'))
+            self.utility_notebook.add(self.strategy_tab, text=self.t('tab_strategy'))
+            self.utility_notebook.add(self.learn_by_history_tab, text=self.t('tab_learn_by_history'))
+            self.utility_notebook.add(self.telegram_tab, text=self.t('tab_telegram'))
 
             self._built_tabs = set()
             self._lazy_tab_builders = {
-                "Risk Engine": ("risk", self.build_risk_tab),
-                "ML Models": ("ml", self.build_ml_tab),
-                "Hybrid $ Engine": ("hybrid", self.build_hybrid_engine_tab),
-                "Backtest Lab": ("backtest", self.build_strategy_tab),
-                "Learn by History": ("learn_by_history", self.build_learn_by_history_tab),
-                "Signal Service": ("telegram", self.build_telegram_tab),
-                "News Fetch": ("news", self.build_news_fetch_tab),
-                "About": ("about", self.build_about_tab),
+                str(self.risk_tab): ("risk", self.build_risk_tab),
+                str(self.ml_tab): ("ml", self.build_ml_tab),
+                str(self.hybrid_engine_tab): ("hybrid", self.build_hybrid_engine_tab),
+                str(self.strategy_tab): ("backtest", self.build_strategy_tab),
+                str(self.learn_by_history_tab): ("learn_by_history", self.build_learn_by_history_tab),
+                str(self.telegram_tab): ("telegram", self.build_telegram_tab),
+                str(self.news_fetch_tab): ("news", self.build_news_fetch_tab),
+                str(self.about_tab): ("about", self.build_about_tab),
             }
 
             self.pc_performance_notebook = ttk.Notebook(self.pc_performance_page)
             self.pc_performance_notebook.pack(fill=tk.BOTH, expand=True)
             self.pc_system_tab = ttk.Frame(self.pc_performance_notebook, padding=12)
             self.performance_tab = ttk.Frame(self.pc_performance_notebook, padding=8)
-            self.pc_performance_notebook.add(self.pc_system_tab, text="System Performance")
+            self.pc_performance_notebook.add(self.pc_system_tab, text=self.t('tab_system_performance'))
             self.pc_performance_notebook.add(self.performance_tab, text=self.t('tab_performance'))
 
             self.notebook.bind('<<NotebookTabChanged>>', self.on_tab_changed)
@@ -2346,7 +2509,8 @@ class HFTProGUI:
                 ("Equity", self.perf_vars['equity']),
                 ("Floating P/L", self.perf_vars['floating']),
                 ("Daily P/L", self.perf_vars['daily_pnl']),
-                ("PROFIT HARI INI (IDR)", self.perf_vars['daily_pnl_idr']),
+                ("SELISIH BALANCE (IDR)", self.perf_vars['session_profit_idr']),
+                ("SELISIH EQUITY (IDR)", self.perf_vars['net_profit_idr']),
                 ("Signals", self.perf_vars['signals']),
             )
             metrics_frame = ttk.Frame(tab)
@@ -3371,7 +3535,15 @@ class HFTProGUI:
                     type_sell=mt5.DEAL_TYPE_SELL,
                 )
                 if not audit.get('complete'):
-                    raise RuntimeError(str(audit.get('reason') or "history incomplete"))
+                    reason = str(audit.get('reason') or "history incomplete")
+                    if reason.startswith("open position ") and "no matching entry deal" in reason:
+                        logger.warning(
+                            "Dashboard trade statistics for %s omit an unresolved open position: %s",
+                            bot_id,
+                            reason,
+                        )
+                    else:
+                        raise RuntimeError(reason)
                 metrics = self.calculate_dashboard_trade_statistics(
                     deals,
                     audit['closed_cycles'],
@@ -3828,7 +4000,8 @@ class HFTProGUI:
                     ("EQUITY", self.perf_vars['equity']),
                     ("FLOATING P/L", self.perf_vars['floating']),
                     ("DAILY P/L", self.perf_vars['daily_pnl']),
-                    ("PROFIT HARI INI (IDR)", self.perf_vars['daily_pnl_idr']),
+                    ("SELISIH BALANCE (IDR)", self.perf_vars['session_profit_idr']),
+                    ("SELISIH EQUITY (IDR)", self.perf_vars['net_profit_idr']),
                 )
                 for column, (caption, value_var) in enumerate(overview_metrics):
                     overview_frame.columnconfigure(column, weight=1, uniform='dashboard_metric')
@@ -3965,6 +4138,15 @@ class HFTProGUI:
                     command=self.on_dry_run_toggled
                 )
                 self.dry_run_checkbox.pack(side=tk.LEFT, padx=5)
+
+                fibonacci_lot_row = ttk.Frame(config_frame)
+                fibonacci_lot_row.pack(fill=tk.X, pady=2)
+                ttk.Checkbutton(
+                    fibonacci_lot_row,
+                    text="Enable Fibonacci lot sizing (1x, 2x, 3x, 5x, 8x...; resets when all positions close)",
+                    variable=self.fibonacci_lot_enabled_var,
+                    command=self.on_checkbox_changed,
+                ).pack(side=tk.LEFT, padx=5)
 
                 # === TRADING SESSIONS ===
                 session_frame = ttk.LabelFrame(scrollable_frame, text="⏰ Trading Sessions (WIB/UTC+7)", padding=10)
@@ -4382,11 +4564,13 @@ class HFTProGUI:
                 'snapshot': None,
                 'daily_volume': None,
                 'realized_pnl': None,
+                'session_pnl': None,
             }
             try:
                 result['snapshot'] = engine.get_performance_snapshot()
                 result['daily_volume'] = engine.get_today_total_volume()
                 result['realized_pnl'] = engine.get_today_closed_pnl()
+                result['session_pnl'] = engine.get_session_profit_snapshot()
             except Exception:
                 logger.exception("Could not collect performance metrics for %s", bot_id)
             finally:
@@ -4394,32 +4578,46 @@ class HFTProGUI:
                     self._performance_metrics_cache[bot_id] = result
                     self._performance_refresh_pending.discard(bot_id)
 
-        def update_daily_profit_idr(
+        def update_session_profit_idr(
             self,
             bot,
             exchange_rate=None,
-            realized_pnl=None,
+            session_pnl=None,
             allow_fetch=True,
         ):
             engine = bot.get('engine')
             if engine is None:
-                self.perf_vars['daily_pnl_idr'].set("—")
+                self.perf_vars['session_profit_idr'].set("—")
+                self.perf_vars['net_profit_idr'].set("—")
                 return
             try:
                 if exchange_rate is None:
                     exchange_rate = self.usd_idr_rate_var.get().strip()
-                if realized_pnl is None:
+                if session_pnl is None:
                     if not allow_fetch:
-                        self.perf_vars['daily_pnl_idr'].set("—")
+                        self.perf_vars['session_profit_idr'].set("—")
+                        self.perf_vars['net_profit_idr'].set("—")
                         return
-                    realized_pnl = engine.get_today_closed_pnl()
-                self.perf_vars['daily_pnl_idr'].set(
-                    format_idr(convert_usd_to_idr(realized_pnl, exchange_rate))
+                    session_pnl = engine.get_session_profit_snapshot()
+                if session_pnl is None:
+                    self.perf_vars['session_profit_idr'].set("—")
+                    self.perf_vars['net_profit_idr'].set("—")
+                    return
+                self.perf_vars['session_profit_idr'].set(
+                    format_idr(
+                        convert_usd_to_idr(session_pnl['balance_change'], exchange_rate)
+                    )
+                )
+                self.perf_vars['net_profit_idr'].set(
+                    format_idr(
+                        convert_usd_to_idr(session_pnl['equity_change'], exchange_rate)
+                    )
                 )
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
-                self.perf_vars['daily_pnl_idr'].set("—")
+                self.perf_vars['session_profit_idr'].set("—")
+                self.perf_vars['net_profit_idr'].set("—")
                 self.log_message(
-                    f"Could not read today's realized profit for IDR display: {exc}",
+                    f"Could not read bot-session profit for IDR display: {exc}",
                     "WARNING",
                 )
 
@@ -4464,9 +4662,9 @@ class HFTProGUI:
                                 self.perf_vars['daily_pnl'].set(
                                     safe_format(snapshot.get('daily_pnl'), 2, prefix="$")
                                 )
-                                self.update_daily_profit_idr(
+                                self.update_session_profit_idr(
                                     bot,
-                                    realized_pnl=performance_cache.get('realized_pnl'),
+                                    session_pnl=performance_cache.get('session_pnl'),
                                     allow_fetch=False,
                                 )
                                 self.perf_vars['signals'].set(
@@ -4515,7 +4713,7 @@ class HFTProGUI:
                                     self.update_equity_chart()
                     else:
                         self.reset_performance_display()
-                        self.update_daily_profit_idr(bot, allow_fetch=False)
+                        self.update_session_profit_idr(bot, allow_fetch=False)
                 else:
                     self.reset_performance_display()
             except Exception as e:
@@ -4545,7 +4743,8 @@ class HFTProGUI:
                 self.perf_vars['losses'].set("0")
                 self.perf_vars['win_rate'].set("0.0%")
                 self.perf_vars['daily_pnl'].set("$0.00")
-                self.perf_vars['daily_pnl_idr'].set("—")
+                self.perf_vars['session_profit_idr'].set("—")
+                self.perf_vars['net_profit_idr'].set("—")
                 self.perf_vars['signals'].set("0")
                 self.perf_vars['position'].set("None")
                 self.perf_vars['position_vol'].set("0.00")
@@ -4693,6 +4892,7 @@ class HFTProGUI:
                 self.commission_var.set(str(config.get('commission_per_trade', '0.9')))
                 self.usd_idr_rate_var.set(str(config.get('usd_idr_rate', 0)))
                 self.dry_run_enabled_var.set(config.get('dry_run_enabled', False))
+                self.fibonacci_lot_enabled_var.set(config.get('fibonacci_lot_enabled', False))
                 self.enable_reversal_var.set(config.get('enable_reversal', False))
 
                 self.enable_ensemble_decision_var.set(config.get('enable_ensemble_decision', True))
@@ -4847,10 +5047,11 @@ class HFTProGUI:
                     or fallback_config.get('usd_idr_rate', 0.0)
                 )
                 config['dry_run_enabled'] = self.dry_run_enabled_var.get()
+                config['fibonacci_lot_enabled'] = self.fibonacci_lot_enabled_var.get()
                 config['enable_reversal'] = self.enable_reversal_var.get()
             except Exception as e:
                 self.log_message(f"⚠ Trading config field error (using fallback): {str(e)}", "WARNING")
-                config.update({k: v for k, v in fallback_config.items() if k in ['symbol', 'default_volume', 'magic_number', 'max_spread', 'filling_mode', 'sl_multiplier', 'tp_mode', 'tp_dollar_amount', 'max_floating_loss', 'max_floating_profit', 'mt5_path', 'enable_ml', 'commission_per_trade', 'usd_idr_rate', 'dry_run_enabled']})
+                config.update({k: v for k, v in fallback_config.items() if k in ['symbol', 'default_volume', 'magic_number', 'max_spread', 'filling_mode', 'sl_multiplier', 'tp_mode', 'tp_dollar_amount', 'max_floating_loss', 'max_floating_profit', 'mt5_path', 'enable_ml', 'commission_per_trade', 'usd_idr_rate', 'dry_run_enabled', 'fibonacci_lot_enabled']})
             
             # AI Features Configuration
             try:
@@ -4979,6 +5180,7 @@ class HFTProGUI:
                 # Get active bot's config
                 import copy
                 config = copy.deepcopy(self.bots[self.active_bot_id]['config'])
+                config['ui_language'] = self.current_language.get()
                 
                 # ✅ VALIDATION: Check if config is empty or has no valid data
                 if not config or len(config) < 5:
@@ -4991,7 +5193,7 @@ class HFTProGUI:
                 field_categories = {
                     'Trading': ['symbol', 'default_volume', 'magic_number', 'max_spread', 'filling_mode', 'sl_multiplier', 'tp_mode', 'tp_dollar_amount'],
                     'Risk Management': ['max_floating_loss', 'max_floating_profit', 'max_daily_loss', 'daily_target_profit', 'max_daily_trades', 'max_daily_volume', 'max_position_size', 'max_positions', 'max_drawdown_pct'],
-                    'Features': ['enable_ml', 'dry_run_enabled', 'enable_reversal', 'commission_per_trade'],
+                    'Features': ['enable_ml', 'dry_run_enabled', 'enable_reversal', 'fibonacci_lot_enabled', 'commission_per_trade'],
                     'Indicators': ['timeframe', 'ema_fast_period', 'ema_slow_period', 'rsi_period', 'rsi_overbought', 'rsi_oversold', 'atr_period', 'momentum_period'],
                     'Sessions': ['trading_sessions_enabled', 'london_session_enabled', 'london_start', 'london_end', 'ny_session_enabled', 'ny_start', 'ny_end', 'asia_session_enabled', 'asia_start', 'asia_end'],
                     'AI Features': ['enable_ensemble_decision', 'ensemble_voting_threshold', 'enable_ml_veto', 'ml_veto_confidence_threshold', 'enable_exit_ml', 'exit_ml_confidence_threshold', 'exit_ml_check_interval', 'exit_ml_look_ahead', 'exit_ml_min_holding', 'exit_ml_model_path', 'enable_ppo_agent', 'ppo_model_path', 'ppo_action_interval', 'ppo_max_position_age'],
@@ -5060,6 +5262,16 @@ class HFTProGUI:
                         loaded_config = json.load(f)
                     if not isinstance(loaded_config, dict):
                         raise ValueError("The selected configuration file must contain a JSON object.")
+                    ui_language = loaded_config.pop('ui_language', None)
+                    if ui_language is not None and (
+                        not isinstance(ui_language, str)
+                        or ui_language not in TRANSLATIONS
+                    ):
+                        messagebox.showerror(
+                            "Invalid Configuration",
+                            f"Unsupported UI language: {ui_language!r}",
+                        )
+                        return
                     if 'default_volume' not in loaded_config and 'volume' in loaded_config:
                         loaded_config['default_volume'] = loaded_config['volume']
                     
@@ -5084,6 +5296,8 @@ class HFTProGUI:
                     )
                     self.bots[self.active_bot_id]['config'] = copy.deepcopy(config)
                     self.apply_config(config)
+                    if ui_language is not None:
+                        self.set_language(ui_language)
                     config_persisted = self.save_bot_config_to_file(self.active_bot_id)
                     session_persisted = self.save_session()
                     if not config_persisted or not session_persisted:
@@ -5272,7 +5486,18 @@ class HFTProGUI:
 
                     progress("Connecting to MT5 and validating the trading symbol...")
                     started = engine.start(progress_callback=progress)
-                    if not started:
+                    if started and engine.session_start_balance is not None:
+                        progress(
+                            f"Session baseline: balance ${engine.session_start_balance:.2f}; "
+                            f"bot floating ${engine.session_start_floating:.2f}."
+                        )
+                    elif started:
+                        self._queue_bot_start_log(
+                            bot_id,
+                            "Session baseline could not be captured; session-profit cards will show —.",
+                            "WARNING",
+                        )
+                    else:
                         error = (
                             f"Engine initialization failed for {config.get('symbol', 'unknown')}. "
                             f"MT5 error: {mt5.last_error()}. Check MT5 path and terminal status."
@@ -5339,6 +5564,9 @@ class HFTProGUI:
             bot['engine'] = engine
             bot['risk_manager'] = risk_manager
             bot['ml_predictor'] = ml_predictor
+            bot['session_start_balance'] = engine.session_start_balance
+            bot['session_started_at'] = engine.session_started_at
+            bot['session_start_floating'] = engine.session_start_floating
             risk_manager.config = bot['config']
             bot['is_running'] = True
             bot['last_start_error'] = ''
@@ -6004,6 +6232,7 @@ class HFTProGUI:
                 # Trading Configuration
                 'symbol': 'GOLD.ls',
                 'default_volume': 0.01,
+                'fibonacci_lot_enabled': False,
                 'magic_number': BOT_MAGIC_NUMBER_BASE + len(self.bots) + 1,
                 'use_risk_management': True,
                 'capital_usage_percent': 50.0,
@@ -6234,6 +6463,16 @@ class HFTProGUI:
             load_config_button = getattr(self, 'load_config_button', None)
             if load_config_button is not None:
                 self._set_parameter_widget_locked(load_config_button, active_locked)
+            manager_load_config_button = getattr(
+                self,
+                'manager_load_config_btn',
+                None,
+            )
+            if manager_load_config_button is not None:
+                self._set_parameter_widget_locked(
+                    manager_load_config_button,
+                    active_locked,
+                )
 
             telegram_bot_id = ''
             selector = getattr(self, 'telegram_bot_selector', None)
@@ -6400,6 +6639,7 @@ class HFTProGUI:
                 self.commission_var.set(str(config.get('commission_per_trade', 0.9)))
                 self.usd_idr_rate_var.set(str(config.get('usd_idr_rate', 0)))
                 self.dry_run_enabled_var.set(config.get('dry_run_enabled', False))
+                self.fibonacci_lot_enabled_var.set(config.get('fibonacci_lot_enabled', False))
                 self.enable_reversal_var.set(config.get('enable_reversal', False))
                 
                 # === AI FEATURES CONFIGURATION ===
@@ -6672,9 +6912,10 @@ class HFTProGUI:
                 if not bot['is_running'] or not bot['engine']:
                     # Bot not running - reset display
                     self.perf_vars['daily_pnl'].set("$0.00")
-                    self.update_daily_profit_idr(
+                    self.update_session_profit_idr(
                         bot,
                         exchange_rate=bot.get('config', {}).get('usd_idr_rate', 0),
+                        session_pnl=None,
                         allow_fetch=False,
                     )
                     self.perf_vars['trades_today'].set("0")
@@ -6697,10 +6938,10 @@ class HFTProGUI:
                 snapshot = performance_cache.get('snapshot')
                 if snapshot:
                     self.perf_vars['daily_pnl'].set(f"${snapshot.get('daily_pnl', 0):.2f}")
-                    self.update_daily_profit_idr(
+                    self.update_session_profit_idr(
                         bot,
                         exchange_rate=bot.get('config', {}).get('usd_idr_rate', 0),
-                        realized_pnl=performance_cache.get('realized_pnl'),
+                        session_pnl=performance_cache.get('session_pnl'),
                         allow_fetch=False,
                     )
                     self.perf_vars['trades_today'].set(str(snapshot.get('trades_today', 0)))
@@ -6793,6 +7034,8 @@ class HFTProGUI:
                 if not self.active_bot_id or self.active_bot_id not in self.bots:
                     self.dashboard_start_btn.config(state=tk.NORMAL)
                     self.dashboard_stop_btn.config(state=tk.DISABLED)
+                    self.manager_start_btn.config(state=tk.NORMAL)
+                    self.manager_stop_btn.config(state=tk.DISABLED)
                     self.refresh_dashboard_state()
                     self.refresh_bot_manager_list()
                     return
@@ -6805,10 +7048,16 @@ class HFTProGUI:
                     self.dashboard_stop_btn.config(
                         state=tk.NORMAL if bot['is_running'] else tk.DISABLED
                     )
+                    self.manager_start_btn.config(state=tk.DISABLED)
+                    self.manager_stop_btn.config(
+                        state=tk.NORMAL if bot['is_running'] else tk.DISABLED
+                    )
                 else:
                     # Bot is stopped - enable START, disable STOP
                     self.dashboard_start_btn.config(state=tk.NORMAL)
                     self.dashboard_stop_btn.config(state=tk.DISABLED)
+                    self.manager_start_btn.config(state=tk.NORMAL)
+                    self.manager_stop_btn.config(state=tk.DISABLED)
                 self.refresh_dashboard_state()
                 self.refresh_bot_manager_list()
                     
@@ -6838,10 +7087,83 @@ class HFTProGUI:
                 self.log_message(f"Update ML status error: {e}", "WARNING")
 
         def on_language_changed(self, event=None):
-            try:
-                self.log_message("Language changed", "INFO")
-            except Exception as e:
-                self.log_message(f"Language change error: {e}", "ERROR")
+            language = {
+                'English': 'EN',
+                'Bahasa': 'ID',
+            }.get(self.language_display_var.get())
+            if language is None:
+                self.log_message(
+                    f"Unsupported language selection: {self.language_display_var.get()}",
+                    "ERROR",
+                )
+                return
+
+            self.current_language.set(language)
+            self.language_label.config(text=self.t('language'))
+            self.title_label.config(text=self.t('title'))
+            self.save_config_button.config(text=self.t('save_configuration'))
+            self.load_config_button.config(text=self.t('load_configuration'))
+            self.manager_save_config_btn.config(text=self.t('save_config_short'))
+            self.manager_load_config_btn.config(text=self.t('load_config_short'))
+            if hasattr(self, 'about_build_series_label'):
+                self.about_build_series_label.config(
+                    text=f"{self.t('build_series')}: {BUILD_SERIES:04d}"
+                )
+                self.about_build_datetime_label.config(
+                    text=f"{self.t('build_datetime')}: {BUILD_TIMESTAMP}"
+                )
+
+            for notebook, tabs in (
+                (
+                    self.notebook,
+                    (
+                        (self.dashboard_tab, 'tab_dashboard'),
+                        (self.bot_manager_tab, 'tab_bot_manager'),
+                        (self.pc_performance_page, 'tab_performance_page'),
+                        (self.hybrid_engine_tab, 'tab_hybrid'),
+                        (self.log_tab, 'tab_log_page'),
+                        (self.about_tab, 'tab_about'),
+                    ),
+                ),
+                (
+                    self.manager_notebook,
+                    (
+                        (self.control_tab, 'tab_control'),
+                        (self.risk_tab, 'tab_risk'),
+                        (self.ml_tab, 'tab_ml'),
+                        (self.utility_tab, 'tab_utility'),
+                    ),
+                ),
+                (
+                    self.utility_notebook,
+                    (
+                        (self.news_fetch_tab, 'tab_news_fetch'),
+                        (self.strategy_tab, 'tab_strategy'),
+                        (self.learn_by_history_tab, 'tab_learn_by_history'),
+                        (self.telegram_tab, 'tab_telegram'),
+                    ),
+                ),
+                (
+                    self.pc_performance_notebook,
+                    (
+                        (self.pc_system_tab, 'tab_system_performance'),
+                        (self.performance_tab, 'tab_performance'),
+                    ),
+                ),
+            ):
+                for tab, translation_key in tabs:
+                    notebook.tab(tab, text=self.t(translation_key))
+
+            self.log_message("Language changed", "INFO")
+
+        def set_language(self, language):
+            if language not in TRANSLATIONS:
+                raise ValueError(f"Unsupported UI language: {language!r}")
+
+            self.language_display_var.set(
+                'English' if language == 'EN' else 'Bahasa'
+            )
+            self.on_language_changed()
 
         def async_init(self):
             """Initialize asynchronously"""
@@ -6934,12 +7256,6 @@ class HFTProGUI:
                 canvas.pack(side="left", fill=tk.BOTH, expand=True)
                 scrollbar.pack(side="right", fill=tk.Y)
                 
-                # Bind mousewheel scroll
-                def _on_mousewheel(event):
-                    canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-                canvas.bind("<MouseWheel>", _on_mousewheel)
-                scrollable_frame.bind("<MouseWheel>", _on_mousewheel)
-
                 # Main container (now inside scrollable frame)
                 main_container = ttk.Frame(scrollable_frame)
                 main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
@@ -7400,11 +7716,6 @@ class HFTProGUI:
                 main_container.bind('<Configure>', on_frame_configure)
                 canvas.bind('<Configure>', lambda e: canvas.itemconfig(canvas_window, width=e.width))
                 
-                # Enable mousewheel scrolling
-                def on_mousewheel(event):
-                    canvas.yview_scroll(int(-1*(event.delta/120)), 'units')
-                canvas.bind_all('<MouseWheel>', on_mousewheel)
-
                 # === BACKTEST CONFIGURATION ===
                 config_frame = ttk.LabelFrame(main_container, text="⚙️ Backtest Configuration", padding=10)
                 config_frame.pack(fill=tk.X, pady=(0, 10), padx=10)
@@ -7433,7 +7744,7 @@ class HFTProGUI:
                 self.bt_timeframe_var = tk.StringVar(value="M5")
                 ttk.Entry(settings_row, textvariable=self.bt_timeframe_var, width=12).pack(side=tk.LEFT, padx=5)
 
-                ttk.Label(settings_row, text="Balance ($):", font=('Segoe UI', 10)).pack(side=tk.LEFT, padx=(20, 5))
+                ttk.Label(settings_row, text="Initial Balance ($):", font=('Segoe UI', 10)).pack(side=tk.LEFT, padx=(20, 5))
                 self.bt_balance_var = tk.StringVar(value="1000")
                 ttk.Entry(settings_row, textvariable=self.bt_balance_var, width=12).pack(side=tk.LEFT, padx=5)
 
@@ -7445,6 +7756,17 @@ class HFTProGUI:
                 self.bt_use_current_config = tk.BooleanVar(value=True)
                 ttk.Checkbutton(config_row, text="Use Current Bot Config", 
                             variable=self.bt_use_current_config).pack(side=tk.LEFT, padx=5)
+
+                ttk.Label(
+                    config_frame,
+                    text=(
+                        "Model note: candle-based EMA/RSI/momentum simulation; "
+                        "live tick order-flow, Hybrid, ensemble, and position-management logic are not replayed."
+                    ),
+                    foreground='#B45309',
+                    wraplength=950,
+                    justify=tk.LEFT,
+                ).pack(anchor=tk.W, padx=5, pady=(0, 4))
 
                 # Control Buttons
                 control_row = ttk.Frame(config_frame)
@@ -7463,8 +7785,8 @@ class HFTProGUI:
                 ttk.Button(control_row, text="📊 Export Results", 
                         command=self.export_backtest_results, width=18).pack(side=tk.LEFT, padx=5)
                 
-                ttk.Button(control_row, text="📁 Export Trades CSV", 
-                        command=self.export_trades_csv, width=18).pack(side=tk.LEFT, padx=11)
+                ttk.Button(control_row, text="📁 Export Trades CSV + PDF",
+                        command=self.export_trades_csv, width=24).pack(side=tk.LEFT, padx=11)
 
                 # Progress Bar
                 progress_frame = ttk.Frame(config_frame)
@@ -7490,6 +7812,7 @@ class HFTProGUI:
                     'losses': tk.StringVar(value="0"),
                     'win_rate': tk.StringVar(value="0.0%"),
                     'total_pnl': tk.StringVar(value="$0.00"),
+                    'final_balance': tk.StringVar(value="$0.00"),
                     'profit_factor': tk.StringVar(value="0.00"),
                     'max_drawdown': tk.StringVar(value="0.0%"),
                     'sharpe_ratio': tk.StringVar(value="0.00"),
@@ -7526,6 +7849,15 @@ class HFTProGUI:
                 self.create_bt_result(res_row3, "Worst Trade:", self.bt_results['worst_trade'], width=15)
                 self.create_bt_result(res_row3, "Avg Trade:", self.bt_results['avg_trade'], width=15)
                 self.create_bt_result(res_row3, "Avg Duration:", self.bt_results['avg_duration'], width=15)
+
+                res_row4 = ttk.Frame(results_grid)
+                res_row4.pack(fill=tk.X, pady=2)
+                self.create_bt_result(
+                    res_row4,
+                    "Final Balance:",
+                    self.bt_results['final_balance'],
+                    width=15,
+                )
 
                 # === ML ANALYSIS RESULTS ===
                 ml_results_frame = ttk.LabelFrame(main_container, text="🤖 ML Analysis Results", padding=10)
@@ -7707,12 +8039,19 @@ class HFTProGUI:
         def display_backtest_results(self, results):
             """Display backtest results in UI with ML predictions"""
             try:
+                self.bt_last_results = dict(results)
+
                 # Update result variables
                 self.bt_results['total_trades'].set(str(results.get('total_trades', 0)))
                 self.bt_results['wins'].set(str(results.get('wins', 0)))
                 self.bt_results['losses'].set(str(results.get('losses', 0)))
                 self.bt_results['win_rate'].set(f"{results.get('win_rate', 0):.1f}%")
                 self.bt_results['total_pnl'].set(f"${results.get('total_pnl', 0):.2f}")
+                final_balance = results.get(
+                    'final_balance',
+                    results.get('initial_balance', 0),
+                )
+                self.bt_results['final_balance'].set(f"${final_balance:,.2f}")
                 self.bt_results['profit_factor'].set(f"{results.get('profit_factor', 0):.2f}")
                 self.bt_results['max_drawdown'].set(f"{results.get('max_drawdown', 0):.2f}%")
                 self.bt_results['sharpe_ratio'].set(f"{results.get('sharpe_ratio', 0):.2f}")
@@ -7785,38 +8124,85 @@ class HFTProGUI:
                     messagebox.showerror("Error", "Please enter a symbol first!")
                     return
 
+                timeframe = self.bt_timeframe_var.get().strip().upper()
+                if timeframe not in SUPPORTED_TIMEFRAMES:
+                    messagebox.showerror(
+                        "Error",
+                        f"Unsupported timeframe '{timeframe}'. Choose a supported MT5 timeframe.",
+                    )
+                    return
+
+                try:
+                    from datetime import timezone
+
+                    backtest_start_day = datetime.strptime(
+                        self.bt_start_date_var.get(), "%Y-%m-%d"
+                    ).date()
+                except ValueError as error:
+                    messagebox.showerror(
+                        "Error",
+                        f"Invalid backtest start date. Use YYYY-MM-DD.\n\n{error}",
+                    )
+                    return
+
+                backtest_start = datetime.combine(
+                    backtest_start_day, datetime.min.time()
+                ).astimezone(timezone.utc)
+                training_end = backtest_start - timedelta(microseconds=1)
+                training_start = backtest_start - timedelta(days=30)
+
                 self.ml_train_btn.config(state=tk.DISABLED)
+                self.bt_run_btn.config(state=tk.DISABLED)
                 self.ml_results['ml_training_status'].set("Training...")
                 self.ml_progress.config(value=0)
                 self.ml_progress_label.set("Starting...")
 
                 def progress_callback(percent, message=""):
-                    self.root.after(0, lambda: self.ml_progress.config(value=percent))
-                    self.root.after(0, lambda: self.ml_progress_label.set(f"{percent:.1f}% {message}"))
+                    self.root.after(
+                        0,
+                        lambda value=percent: self.ml_progress.config(value=value),
+                    )
+                    self.root.after(
+                        0,
+                        lambda value=percent, text=message: self.ml_progress_label.set(
+                            f"{value:.1f}% {text}"
+                        ),
+                    )
 
                 def ml_training_thread():
+                    mt5 = None
+                    owns_mt5_connection = False
                     try:
                         self.root.after(0, lambda: self.add_bt_log("="*60, "INFO"))
                         self.root.after(0, lambda: self.add_bt_log("🧠 Starting ML Model Training...", "INFO"))
                         self.root.after(0, lambda: self.add_bt_log(f"📊 Symbol: {symbol}", "INFO"))
-                        self.root.after(0, lambda: self.add_bt_log("⏳ Collecting historical data (30 days)...", "INFO"))
+                        self.root.after(
+                            0,
+                            lambda: self.add_bt_log(
+                                f"📅 Training only on data before backtest start: "
+                                f"{training_start.isoformat()} to {training_end.isoformat()}",
+                                "INFO",
+                            ),
+                        )
 
-                        # Import ML predictor
                         from ml_predictor import MLPredictor
                         import MetaTrader5 as mt5
 
-                        # Initialize MT5 first
-                        if not mt5.initialize():
-                            self.root.after(0, lambda: self.add_bt_log("❌ Failed to initialize MT5", "ERROR"))
-                            self.root.after(0, lambda: self.add_bt_log("   Make sure MT5 is running", "ERROR"))
-                            self.root.after(0, lambda: self.ml_results['ml_trained'].set("❌ MT5 Failed"))
-                            self.root.after(0, lambda: self.ml_results['ml_training_status'].set("MT5 Error"))
-                            progress_callback(0, "MT5 Error")
-                            return
+                        if mt5.terminal_info() is None:
+                            if not mt5.initialize():
+                                raise RuntimeError(
+                                    "MT5 initialization failed. Make sure the terminal is running."
+                                )
+                            owns_mt5_connection = True
+                            self.root.after(0, lambda: self.add_bt_log("✓ MT5 initialized", "INFO"))
+                        else:
+                            self.root.after(
+                                0,
+                                lambda: self.add_bt_log(
+                                    "✓ Using the existing MT5 connection", "INFO"
+                                ),
+                            )
 
-                        self.root.after(0, lambda: self.add_bt_log("✓ MT5 initialized", "INFO"))
-
-                        # Get bot config
                         if self.active_bot_id and self.active_bot_id in self.bots:
                             import copy
                             config = copy.deepcopy(self.bots[self.active_bot_id]['config'])
@@ -7824,54 +8210,135 @@ class HFTProGUI:
                             config = self.get_config_from_gui()
 
                         config['symbol'] = symbol
+                        config['timeframe'] = timeframe
                         config['enable_ml'] = True
 
-                        # Initialize ML predictor
-                        self.root.after(0, lambda: self.add_bt_log(f"📚 Initializing ML predictor for {symbol}...", "INFO"))
-                        ml_predictor = MLPredictor(symbol, config)
+                        timeframe_code = getattr(mt5, f"TIMEFRAME_{timeframe}", None)
+                        if timeframe_code is None:
+                            raise ValueError(f"MT5 does not expose TIMEFRAME_{timeframe}")
 
-                        # Train with progress callback
-                        self.root.after(0, lambda: self.add_bt_log("📚 Training models (RandomForest + GradientBoosting)...", "INFO"))
-                        success = ml_predictor.train(days=30, progress_callback=progress_callback)
+                        actual_symbol = symbol
+                        symbol_info = mt5.symbol_info(actual_symbol)
+                        if symbol_info is None:
+                            requested_base = symbol.upper().split('.')[0]
+                            available = mt5.symbols_get() or []
+                            actual_symbol = next(
+                                (
+                                    item.name
+                                    for item in available
+                                    if item.name.upper() == symbol.upper()
+                                ),
+                                None,
+                            )
+                            if actual_symbol is None:
+                                actual_symbol = next(
+                                    (
+                                        item.name
+                                        for item in available
+                                        if item.name.upper().split('.')[0] == requested_base
+                                    ),
+                                    None,
+                                )
+                            if actual_symbol is None:
+                                raise ValueError(f"Symbol '{symbol}' was not found in MT5.")
+                            symbol_info = mt5.symbol_info(actual_symbol)
+                        if symbol_info is None:
+                            raise ValueError(f"MT5 symbol information is unavailable for {actual_symbol}.")
+                        config['symbol'] = actual_symbol
 
-                        if success:
-                            self.root.after(0, lambda: self.add_bt_log("✅ ML Model Training Completed!", "SUCCESS"))
-                            self.root.after(0, lambda: self.ml_results['ml_trained'].set("✅ Trained"))
-                            self.root.after(0, lambda: self.ml_results['ml_training_status'].set("Ready"))
-                            progress_callback(100, "Done")
+                        progress_callback(10, "Downloading training history")
+                        rates = mt5.copy_rates_range(
+                            actual_symbol,
+                            timeframe_code,
+                            training_start,
+                            training_end,
+                        )
+                        if rates is None or len(rates) == 0:
+                            raise ValueError(
+                                f"No historical bars available for {actual_symbol} before the backtest start."
+                            )
 
-                            # Store ML predictor for backtest
-                            self.ml_predictor = ml_predictor
+                        ml_predictor = MLPredictor(actual_symbol, config)
+                        features, labels = ml_predictor.prepare_training_data(
+                            rates,
+                            symbol_info,
+                            config,
+                        )
+                        self.root.after(
+                            0,
+                            lambda sample_count=len(features): self.add_bt_log(
+                                f"📚 Training directional model with {sample_count} samples...",
+                                "INFO",
+                            ),
+                        )
+                        progress_callback(60, "Fitting model")
+                        results = ml_predictor.train_models(features, labels)
+                        if results.get('status') != 'success' or not ml_predictor.is_trained:
+                            raise RuntimeError("The ML predictor did not return a trained model.")
 
-                            # Log training stats
-                            if hasattr(ml_predictor, 'training_stats'):
-                                stats = ml_predictor.training_stats
-                                self.root.after(0, lambda: self.add_bt_log(f"  📈 Training Accuracy: {stats.get('train_accuracy', 0):.2%}", "INFO"))
-                                self.root.after(0, lambda: self.add_bt_log(f"  🎯 Test Accuracy: {stats.get('test_accuracy', 0):.2%}", "INFO"))
-                        else:
-                            self.root.after(0, lambda: self.add_bt_log("❌ ML Training Failed!", "ERROR"))
-                            self.root.after(0, lambda: self.add_bt_log("   Check backtest logs for details", "ERROR"))
-                            self.root.after(0, lambda: self.ml_results['ml_trained'].set("❌ Failed"))
-                            self.root.after(0, lambda: self.ml_results['ml_training_status'].set("Failed"))
-                            progress_callback(0, "Failed")
+                        self.ml_predictor = ml_predictor
+                        metrics = results.get('metrics', {}).get('direction_model', {})
+                        self.root.after(0, lambda: self.add_bt_log("✅ ML Model Training Completed!", "SUCCESS"))
+                        self.root.after(0, lambda: self.ml_results['ml_trained'].set("✅ Trained"))
+                        self.root.after(0, lambda: self.ml_results['ml_training_status'].set("Ready"))
+                        self.root.after(
+                            0,
+                            lambda accuracy=metrics.get('train_score', 0): self.add_bt_log(
+                                f"  📈 Training Accuracy: {accuracy:.2%}", "INFO"
+                            ),
+                        )
+                        self.root.after(
+                            0,
+                            lambda accuracy=metrics.get('test_score', 0): self.add_bt_log(
+                                f"  🎯 Chronological holdout accuracy: {accuracy:.2%}",
+                                "INFO",
+                            ),
+                        )
+                        progress_callback(100, "Done")
 
                         self.root.after(0, lambda: self.add_bt_log("="*60, "INFO"))
 
-                    except ImportError as e:
-                        self.root.after(0, lambda: self.add_bt_log("❌ Failed to import ML predictor", "ERROR"))
-                        self.root.after(0, lambda: self.add_bt_log(f"   Error: {str(e)}", "ERROR"))
-                        self.root.after(0, lambda: self.add_bt_log("   Make sure ml_predictor.py is in the same folder", "ERROR"))
-                        self.root.after(0, lambda: self.ml_results['ml_trained'].set("❌ Import Failed"))
-                        progress_callback(0, "Import Error")
                     except Exception as e:
                         import traceback
                         tb_str = traceback.format_exc()
-                        self.root.after(0, lambda: self.add_bt_log(f"❌ ML Training Error: {str(e)}", "ERROR"))
-                        self.root.after(0, lambda: self.add_bt_log(f"   Traceback: {tb_str}", "ERROR"))
+                        error_message = str(e)
+                        self.root.after(
+                            0,
+                            lambda message=error_message: self.add_bt_log(
+                                f"❌ ML Training Error: {message}", "ERROR"
+                            ),
+                        )
+                        self.root.after(
+                            0,
+                            lambda traceback_text=tb_str: self.add_bt_log(
+                                f"   Traceback: {traceback_text}", "ERROR"
+                            ),
+                        )
                         self.root.after(0, lambda: self.ml_results['ml_trained'].set("❌ Error"))
-                        progress_callback(0, f"Error: {str(e)}")
+                        self.root.after(0, lambda: self.ml_results['ml_training_status'].set("Failed"))
+                        progress_callback(0, f"Error: {error_message}")
                     finally:
-                        self.root.after(0, lambda: self.ml_train_btn.config(state=tk.NORMAL))
+                        try:
+                            if mt5 is not None and owns_mt5_connection:
+                                mt5.shutdown()
+                        except Exception as shutdown_error:
+                            message = str(shutdown_error)
+                            self.root.after(
+                                0,
+                                lambda error=message: self.add_bt_log(
+                                    f"⚠️ Failed to release the ML training MT5 connection: {error}",
+                                    "WARNING",
+                                ),
+                            )
+                        finally:
+                            self.root.after(
+                                0,
+                                lambda: self.ml_train_btn.config(state=tk.NORMAL),
+                            )
+                            self.root.after(
+                                0,
+                                lambda: self.bt_run_btn.config(state=tk.NORMAL),
+                            )
 
                 # Start training thread
                 threading.Thread(target=ml_training_thread, daemon=True, name="MLTrainingThread").start()
@@ -7879,6 +8346,9 @@ class HFTProGUI:
             except Exception as e:
                 messagebox.showerror("Error", f"ML training error: {str(e)}")
                 self.ml_train_btn.config(state=tk.NORMAL)
+                self.bt_run_btn.config(state=tk.NORMAL)
+                self.ml_results['ml_trained'].set("❌ Error")
+                self.ml_results['ml_training_status'].set("Failed")
 
         def cancel_backtest(self):
             """Cancel running backtest"""
@@ -7948,6 +8418,12 @@ class HFTProGUI:
                             'worst_trade': self.bt_results['worst_trade'].get(),
                             'avg_trade':  self.bt_results['avg_trade'].get(),
                             'avg_duration': self.bt_results['avg_duration'].get(),
+                            'initial_balance': self.bt_last_results.get(
+                                'initial_balance',
+                                float(self.bt_balance_var.get()),
+                            ) if getattr(self, 'bt_last_results', None) else float(self.bt_balance_var.get()),
+                            'final_balance': self.bt_last_results.get('final_balance', 0)
+                            if getattr(self, 'bt_last_results', None) else 0,
                         },
                         'trades': []
                     }
@@ -7974,121 +8450,84 @@ class HFTProGUI:
                 messagebox.showerror("Error", error_msg)
 
         def export_trades_csv(self):
-            """Export trade history to CSV with running balance"""
-            try: 
-                if not hasattr(self, 'bt_trade_list') or len(self.bt_trade_list) == 0:
+            """Export the backtest trade history as sibling CSV and PDF reports."""
+            try:
+                trades = getattr(self, 'bt_trade_list', [])
+                if not trades:
                     self._show_warning("Warning", "No trades to export!")
                     return
-                
-                # Get account number
+
+                last_results = getattr(self, 'bt_last_results', None)
+                if not last_results:
+                    self._show_warning("Warning", "Run a backtest before exporting trades.")
+                    return
+
                 account_number = "Unknown"
                 try:
                     import MetaTrader5 as mt5
                     account = mt5.account_info()
                     if account:
                         account_number = str(account.login)
-                except:
-                    account_number = "Unknown"
-                
-                # Create filename with account number
+                except Exception as error:
+                    self.add_bt_log(
+                        f"Could not read MT5 account number for export: {error}",
+                        "WARNING",
+                    )
+
+                initial_balance = float(last_results['initial_balance'])
+                final_balance = float(last_results['final_balance'])
+                symbol = str(last_results.get('symbol', self.bt_symbol_var.get()))
+                timeframe = str(last_results.get('timeframe', self.bt_timeframe_var.get()))
+                company = (
+                    self.bt_company_var.get()
+                    if hasattr(self, 'bt_company_var')
+                    else "Unknown"
+                )
+                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
                 filename = filedialog.asksaveasfilename(
                     defaultextension=".csv",
-                    filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
-                    title="Export Trade History",
-                    initialfile=f"trades_{account_number}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+                    filetypes=[("CSV and PDF reports", "*.csv")],
+                    title="Export Trades (CSV and PDF)",
+                    initialfile=f"trades_{account_number}_{timestamp}.csv",
+                    confirmoverwrite=False,
                 )
-                
-                if filename:
-                    import csv
-                    
-                    with open(filename, 'w', newline='') as f:
-                        writer = csv.writer(f)
-                        
-                        # Get initial balance from first trade's Saldo Awal
-                        initial_balance = 0.0
-                        if len(self.bt_trade_list) > 0:
-                            first_trade = self.bt_trade_list[0]
-                            initial_balance = float(first_trade.get('profit', 0))
-                            # Calculate backward to get true initial balance
-                            running_balance = 0.0
-                            for i, trade in enumerate(self.bt_trade_list):
-                                profit = float(trade.get('profit', 0))
-                                if i == 0:
-                                    initial_balance = -profit  # First trade's profit to reverse back to initial
-                                running_balance += profit
-                            # Get initial balance from first trade
-                            initial_balance = 0.0
-                            if len(self.bt_trade_list) > 0:
-                                # Reverse calculate from all trades
-                                total_profit = sum(float(t.get('profit', 0)) for t in self.bt_trade_list)
-                                initial_balance = self.balance - total_profit if hasattr(self, 'balance') else 1000.0
-                                # Or use the value from backtest
-                                if hasattr(self, 'bt_balance_var'):
-                                    try:
-                                        initial_balance = float(self.bt_balance_var.get())
-                                    except:
-                                        initial_balance = 1000.0
-                        
-                        # Baris pertama: Initial Balance
-                        writer.writerow(['Initial Balance ($)', initial_balance])
-                        writer.writerow([])  # Empty row for spacing
-                        
-                        # Get volume from trading configuration
-                        try:
-                            volume = float(self.volume_var.get().strip())
-                        except:
-                            volume = 0.01
-                        
-                        # Header
-                        writer.writerow(['#', 'Entry Time', 'Exit Time', 'Type', 'Entry Price', 
-                                    'Exit Price', 'Volume', 'Profit', 'Saldo Awal', 'Saldo Akhir', 'Duration', 'Reason', 
-                                    'Symbol', 'Period', 'Company'])
-                        
-                        # Calculate running balance
-                        running_balance = initial_balance
-                        
-                        # Trades
-                        for i, trade in enumerate(self.bt_trade_list, 1):
-                            # Format datetime
-                            entry_time = trade.get('entry_time', '')
-                            exit_time = trade.get('exit_time', '')
-                            
-                            if isinstance(entry_time, datetime):
-                                entry_time = entry_time.strftime('%Y-%m-%d %H:%M:%S')
-                            if isinstance(exit_time, datetime):
-                                exit_time = exit_time.strftime('%Y-%m-%d %H:%M:%S')
-                            
-                            profit = float(trade.get('profit', 0))
-                            saldo_awal = running_balance
-                            saldo_akhir = running_balance + profit
-                            running_balance = saldo_akhir
-                            
-                            # Get trading parameters
-                            symbol = self.bt_symbol_var.get() if hasattr(self, 'bt_symbol_var') else 'Unknown'
-                            period = self.bt_timeframe_var.get() if hasattr(self, 'bt_timeframe_var') else 'Unknown'
-                            company = self.bt_company_var.get() if hasattr(self, 'bt_company_var') else 'Unknown'
-                            
-                            writer.writerow([
-                                i,
-                                entry_time,
-                                exit_time,
-                                trade.get('type', ''),
-                                f"{trade.get('entry_price', 0):.5f}",
-                                f"{trade.get('exit_price', 0):.5f}",
-                                f"{volume:.2f}",
-                                f"{profit:.2f}",
-                                f"{saldo_awal:.2f}",
-                                f"{saldo_akhir:.2f}",
-                                trade.get('duration', ''),
-                                trade.get('reason', ''),
-                                symbol,
-                                period,
-                                company
-                            ])
-                    
-                    self.add_bt_log(f"✓ Trades exported to: {filename}", "SUCCESS")
-                    messagebox.showinfo("Success", f"Trades exported to:\n{filename}")
-                    
+                if not filename:
+                    return
+
+                from pathlib import Path
+                from backtest_trade_export import export_backtest_trades
+
+                csv_path = Path(filename).with_suffix(".csv")
+                pdf_path = csv_path.with_suffix(".pdf")
+                existing_paths = [path for path in (csv_path, pdf_path) if path.exists()]
+                if existing_paths and not messagebox.askyesno(
+                    "Confirm Overwrite",
+                    "The following output file(s) already exist:\n"
+                    + "\n".join(str(path) for path in existing_paths)
+                    + "\n\nReplace them?",
+                ):
+                    return
+
+                csv_path, pdf_path = export_backtest_trades(
+                    trades,
+                    str(csv_path),
+                    initial_balance=initial_balance,
+                    final_balance=final_balance,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    start_date=self.bt_start_date_var.get(),
+                    end_date=self.bt_end_date_var.get(),
+                    account_number=account_number,
+                    company=company,
+                )
+                self.add_bt_log(
+                    f"✓ Trades exported to CSV and PDF: {csv_path} | {pdf_path}",
+                    "SUCCESS",
+                )
+                messagebox.showinfo(
+                    "Export Complete",
+                    f"Trade reports created:\n{csv_path}\n{pdf_path}",
+                )
             except Exception as e:
                 error_msg = f"Export trades error: {str(e)}"
                 self.add_bt_log(error_msg, "ERROR")
@@ -8097,33 +8536,47 @@ class HFTProGUI:
         def run_backtest(self):
             """Run backtest in background thread with progress tracking"""
             try:
-                # ✅ FIX 1: Validate inputs PROPERLY
                 try:
-                    start_date = datetime.strptime(self.bt_start_date_var.get(), "%Y-%m-%d")
-                    end_date = datetime.strptime(self.bt_end_date_var.get(), "%Y-%m-%d")
-                    
-                    if start_date >= end_date:
-                        messagebox.showerror("Error", "Start date must be before end date!")
+                    from datetime import timezone
+
+                    start_day = datetime.strptime(
+                        self.bt_start_date_var.get(), "%Y-%m-%d"
+                    ).date()
+                    end_day = datetime.strptime(
+                        self.bt_end_date_var.get(), "%Y-%m-%d"
+                    ).date()
+
+                    if start_day > end_day:
+                        messagebox.showerror("Error", "Start date must not be after end date!")
                         return
-                    
-                    days_diff = (end_date - start_date).days
-                    
+
+                    days_diff = (end_day - start_day).days + 1
                     if days_diff > 365:
-                        response = messagebox.askyesno(
-                            "Long Backtest Warning", 
-                            f"Backtest period is {days_diff} days ({days_diff/365:.1f} years).\n\n" +
-                            "This may take a long time and use significant memory.\n\n" +
-                            "Continue anyway?"
+                        messagebox.showerror(
+                            "Error",
+                            "Backtest range cannot exceed 365 calendar days.",
                         )
-                        if not response:
-                            return
-                    
-                    if days_diff < 1:
-                        messagebox.showerror("Error", "Backtest period must be at least 1 day!")
                         return
-                        
+
+                    start_date = datetime.combine(
+                        start_day, datetime.min.time()
+                    ).astimezone(timezone.utc)
+                    end_date = (
+                        datetime.combine(
+                            end_day + timedelta(days=1), datetime.min.time()
+                        ).astimezone(timezone.utc)
+                        - timedelta(microseconds=1)
+                    )
                 except ValueError as e:
                     messagebox.showerror("Error", f"Invalid date format!\n\nUse YYYY-MM-DD format.\n\nError: {e}")
+                    return
+
+                timeframe = self.bt_timeframe_var.get().strip().upper()
+                if timeframe not in SUPPORTED_TIMEFRAMES:
+                    messagebox.showerror(
+                        "Error",
+                        f"Unsupported timeframe '{timeframe}'. Choose a supported MT5 timeframe.",
+                    )
                     return
 
                 # ✅ FIX 2: Validate balance from GUI
@@ -8144,6 +8597,35 @@ class HFTProGUI:
                     messagebox.showerror("Error", "Please enter a symbol!")
                     return
 
+                config_uses_ml = self.enable_ml_var.get()
+                ml_predictor = None
+                if config_uses_ml:
+                    candidates = [getattr(self, 'ml_predictor', None)]
+                    if self.active_bot_id and self.active_bot_id in self.bots:
+                        candidates.append(self.bots[self.active_bot_id].get('ml_predictor'))
+
+                    requested_symbol = symbol.upper()
+                    requested_base = requested_symbol.split('.')[0]
+                    ml_predictor = next(
+                        (
+                            predictor
+                            for predictor in candidates
+                            if predictor is not None
+                            and getattr(predictor, 'is_trained', False)
+                            and str(getattr(predictor, 'symbol', '')).upper().split('.')[0]
+                            == requested_base
+                        ),
+                        None,
+                    )
+                    if ml_predictor is None:
+                        messagebox.showerror(
+                            "ML Model Required",
+                            "ML is enabled, but there is no trained model for this symbol. "
+                            "Train the model using data before the backtest start date, "
+                            "or disable ML for this run.",
+                        )
+                        return
+
                 # Update UI state
                 self.bt_run_btn.config(state=tk.DISABLED)
                 self.bt_cancel_btn.config(state=tk.NORMAL)
@@ -8151,6 +8633,7 @@ class HFTProGUI:
 
                 # Clear previous results
                 self.bt_trade_list = []
+                self.bt_last_results = None
                 for item in self.bt_trades_tree.get_children():
                     self.bt_trades_tree.delete(item)
                 
@@ -8164,6 +8647,8 @@ class HFTProGUI:
                         self.bt_results[key].set("0.00")
                     elif key == 'avg_duration':
                         self.bt_results[key].set("0 min")
+                    elif key == 'final_balance':
+                        self.bt_results[key].set(f"${initial_balance:,.2f}")
                     else:
                         self.bt_results[key].set("$0.00")
 
@@ -8177,8 +8662,13 @@ class HFTProGUI:
                 self.add_bt_log("="*60, "INFO")
                 self.add_bt_log(f"📅 Period: {self.bt_start_date_var.get()} to {self.bt_end_date_var.get()}", "INFO")
                 self.add_bt_log(f"📊 Symbol: {symbol}", "INFO")
+                self.add_bt_log(f"⏱️ Timeframe: {timeframe}", "INFO")
                 self.add_bt_log(f"💰 Initial Balance: ${initial_balance: ,.2f}", "INFO")
-                self.add_bt_log(f"📆 Duration: {days_diff} days", "INFO")
+                self.add_bt_log(f"📆 Inclusive duration: {days_diff} calendar days", "INFO")
+                self.add_bt_log(
+                    "⚠️ Candle-based model only; live tick order-flow, Hybrid, ensemble, and other live engines are not replayed.",
+                    "WARNING",
+                )
 
                 # ✅ CRITICAL FIX: Create thread-safe callback
                 progress_callback = ThreadSafeCallback(self.root, self.update_bt_progress)
@@ -8200,65 +8690,20 @@ class HFTProGUI:
                         
                         # ✅ OVERRIDE CRITICAL PARAMS FROM GUI (ALWAYS!)
                         config['symbol'] = symbol  # ← MUST use GUI symbol!  
+                        config['timeframe'] = timeframe
                         self.root.after(0, lambda: self.add_bt_log(f"✓ Symbol: {symbol}", "INFO"))
+                        self.root.after(0, lambda: self.add_bt_log(f"✓ Timeframe: {timeframe}", "INFO"))
                         self.root.after(0, lambda: self.add_bt_log(f"✓ Initial balance: ${initial_balance:,.2f}", "INFO"))
                         
-                        # ✅ FIX #9: ENSURE ALL ML PARAMETERS FROM GUI ARE INCLUDED IN BACKTEST
-                        self.root.after(0, lambda: self.add_bt_log("", "INFO"))
-                        self.root.after(0, lambda: self.add_bt_log("⚙️ Syncing ML Parameters from GUI:", "INFO"))
-                        
-                        # Ensemble Decision Engine
-                        config['enable_ensemble_decision'] = self.enable_ensemble_decision_var.get()
-                        self.root.after(0, lambda: self.add_bt_log(f"  ✓ Ensemble Decision Engine: {'ENABLED' if self.enable_ensemble_decision_var.get() else 'DISABLED'}", "INFO"))
-                        
-                        try:
-                            config['ensemble_voting_threshold'] = float(str(self.ensemble_voting_threshold_var.get()).strip() or 0.6)
-                            self.root.after(0, lambda: self.add_bt_log(f"  ✓ Ensemble Voting Threshold: {config.get('ensemble_voting_threshold', 0.6)}", "INFO"))
-                        except:
-                            config['ensemble_voting_threshold'] = 0.6
-                        
-                        # ML Veto System
-                        config['enable_ml_veto'] = self.enable_ml_veto_var.get()
-                        self.root.after(0, lambda: self.add_bt_log(f"  ✓ ML Veto System: {'ENABLED' if self.enable_ml_veto_var.get() else 'DISABLED'}", "INFO"))
-                        
-                        try:
-                            config['ml_veto_confidence_threshold'] = float(str(self.ml_veto_confidence_threshold_var.get()).strip() or 0.6)
-                            self.root.after(0, lambda: self.add_bt_log(f"  ✓ ML Veto Confidence Threshold: {config.get('ml_veto_confidence_threshold', 0.6)}", "INFO"))
-                        except:
-                            config['ml_veto_confidence_threshold'] = 0.6
-                        
-                        # Exit ML Predictor
-                        config['enable_exit_ml'] = self.enable_exit_ml_var.get()
-                        self.root.after(0, lambda: self.add_bt_log(f"  ✓ Exit ML Predictor: {'ENABLED' if self.enable_exit_ml_var.get() else 'DISABLED'}", "INFO"))
-                        
-                        try:
-                            config['exit_ml_confidence_threshold'] = float(str(self.exit_ml_confidence_threshold_var.get()).strip() or 0.7)
-                            config['exit_ml_check_interval'] = int(str(self.exit_ml_check_interval_var.get()).strip() or 30)
-                            config['exit_ml_look_ahead'] = int(str(self.exit_ml_look_ahead_var.get()).strip() or 10)
-                            config['exit_ml_min_holding'] = int(str(self.exit_ml_min_holding_var.get()).strip() or 3)
-                            self.root.after(0, lambda: self.add_bt_log(f"  ✓ Exit ML Confidence Threshold: {config.get('exit_ml_confidence_threshold', 0.7)}", "INFO"))
-                        except:
-                            config.setdefault('exit_ml_confidence_threshold', 0.7)
-                            config.setdefault('exit_ml_check_interval', 30)
-                            config.setdefault('exit_ml_look_ahead', 10)
-                            config.setdefault('exit_ml_min_holding', 3)
-                        
-                        # PPO Position Management
-                        config['enable_ppo_agent'] = self.enable_ppo_agent_var.get()
-                        self.root.after(0, lambda: self.add_bt_log(f"  ✓ PPO Position Management: {'ENABLED' if self.enable_ppo_agent_var.get() else 'DISABLED'}", "INFO"))
-                        
-                        try:
-                            config['ppo_action_interval'] = int(str(self.ppo_action_interval_var.get()).strip() or 60)
-                            config['ppo_max_position_age'] = int(str(self.ppo_max_position_age_var.get()).strip() or 3600)
-                            self.root.after(0, lambda: self.add_bt_log(f"  ✓ PPO Action Interval: {config.get('ppo_action_interval', 60)}s", "INFO"))
-                        except:
-                            config.setdefault('ppo_action_interval', 60)
-                            config.setdefault('ppo_max_position_age', 3600)
-                        
-                        # Main ML Enable Flag
+                        # The candle simulator does not replay the live ensemble, veto, exit-ML, or PPO engines.
                         config['enable_ml'] = self.enable_ml_var.get()
-                        self.root.after(0, lambda: self.add_bt_log(f"  ✓ ML Predictions: {'ENABLED' if self.enable_ml_var.get() else 'DISABLED'}", "INFO"))
-                        self.root.after(0, lambda: self.add_bt_log("", "INFO"))
+                        self.root.after(
+                            0,
+                            lambda: self.add_bt_log(
+                                f"✓ Candle-model ML: {'ENABLED' if self.enable_ml_var.get() else 'DISABLED'}",
+                                "INFO",
+                            ),
+                        )
 
                         # Import backtester
                         self.root.after(0, lambda: self.add_bt_log("📦 Loading backtester module...", "INFO"))
@@ -8266,31 +8711,18 @@ class HFTProGUI:
                         
                         from strategy_backtester import StrategyBacktester
                         
-                        # ✅ GET ML PREDICTOR IF AVAILABLE
-                        ml_predictor = getattr(self, 'ml_predictor', None)
-                        if ml_predictor and hasattr(ml_predictor, 'is_trained') and ml_predictor.is_trained:
-                            self.root.after(0, lambda: self.add_bt_log("✅ ML Predictor available and trained", "SUCCESS"))
-                        else:
-                            ml_predictor = None
+                        if ml_predictor is not None:
+                            self.root.after(
+                                0,
+                                lambda: self.add_bt_log(
+                                    "✅ Trained ML Predictor available for this symbol",
+                                    "SUCCESS",
+                                ),
+                            )
                         
                         # ✅ CREATE BACKTESTER WITH ISOLATED BALANCE AND ML PREDICTOR
                         self.root.after(0, lambda: self.add_bt_log("✓ Backtester initialized", "SUCCESS"))
                         backtester = StrategyBacktester(config, initial_balance, ml_predictor=ml_predictor)  # ← WITH ML!
-                        
-                        # ✅ CHECK SYMBOL AVAILABILITY WITH FUZZY MATCHING
-                        self.root.after(0, lambda: self.add_bt_log(f"🔍 Checking symbol availability...", "INFO"))
-                        actual_symbol = backtester.find_symbol_in_mt5(symbol)
-                        
-                        if not actual_symbol:
-                            # Symbol not found
-                            available_symbols = backtester.get_available_symbols()
-                            self.root.after(0, lambda: self.add_bt_log(f"❌ Symbol '{symbol}' NOT FOUND in MT5", "ERROR"))
-                            self.root.after(0, lambda: self.add_bt_log(f"Available symbols (first 20): {', '.join(available_symbols[:20])}", "INFO"))
-                            self.root.after(0, lambda: self.add_bt_log("Trying with case-insensitive matching or partial matching...", "INFO"))
-                            self.root.after(0, lambda: self.bt_progress_label.set("Symbol not available"))
-                            return
-                        
-                        self.root.after(0, lambda: self.add_bt_log(f"✓ Symbol found: '{symbol}' → '{actual_symbol}'", "SUCCESS"))
                         
                         # Run backtest with progress tracking
                         self.root.after(0, lambda: self.add_bt_log("⏳ Running backtest simulation...", "INFO"))
@@ -8440,12 +8872,15 @@ class HFTProGUI:
             try:
                 selected_tab = event.widget.select()
                 tab_text = event.widget.tab(selected_tab, "text")
-                self._build_lazy_tab(tab_text)
+                self._build_lazy_tab(selected_tab)
 
-                if event.widget is self.manager_notebook and tab_text == "Utility":
+                if (
+                    event.widget is self.manager_notebook
+                    and selected_tab == str(self.utility_tab)
+                ):
                     utility_tab = self.utility_notebook.select()
                     utility_text = self.utility_notebook.tab(utility_tab, "text")
-                    self._build_lazy_tab(utility_text)
+                    self._build_lazy_tab(utility_tab)
 
                 self._update_parameter_edit_lock()
                 
@@ -8476,7 +8911,10 @@ class HFTProGUI:
                 if ("About" in tab_text or "Tentang" in tab_text):
                     self.update_about_tab()
 
-                if event.widget in (self.manager_notebook, self.utility_notebook):
+                if (
+                    event.widget in (self.manager_notebook, self.utility_notebook)
+                    or selected_tab == str(self.hybrid_engine_tab)
+                ):
                     self._apply_trading_parameters_theme()
 
                 self.refresh_bot_manager_list()
@@ -9235,11 +9673,6 @@ This is a test message from Aventa HFT Pro 2026"""
                 # Pack canvas and scrollbar
                 canvas.pack(side="left", fill="both", expand=True)
                 scrollbar.pack(side="right", fill="y")
-
-                # Bind mousewheel to canvas
-                def _on_mousewheel(event):
-                    canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-                canvas.bind_all("<MouseWheel>", _on_mousewheel)
 
                 # Main container (now inside scrollable frame)
                 main_container = ttk.Frame(scrollable_frame)
@@ -10571,8 +11004,20 @@ This is a test message from Aventa HFT Pro 2026"""
                 self.about_logo_label = ttk.Label(header_frame)
                 self.about_logo_label.pack(side=tk.RIGHT, anchor=tk.NE)
 
-                self.about_version_label = ttk.Label(main_container, text="Version: 10.1", font=('Segoe UI', 10))
+                self.about_version_label = ttk.Label(main_container, text="Version: 11.0", font=('Segoe UI', 10))
                 self.about_version_label.pack(anchor=tk.W, pady=(2,6))
+                self.about_build_series_label = ttk.Label(
+                    main_container,
+                    text=f"{self.t('build_series')}: {BUILD_SERIES:04d}",
+                    font=('Segoe UI', 9),
+                )
+                self.about_build_series_label.pack(anchor=tk.W, pady=(0, 2))
+                self.about_build_datetime_label = ttk.Label(
+                    main_container,
+                    text=f"{self.t('build_datetime')}: {BUILD_TIMESTAMP}",
+                    font=('Segoe UI', 9),
+                )
+                self.about_build_datetime_label.pack(anchor=tk.W, pady=(0, 6))
 
                 # Short program description
                 desc_label = ttk.Label(main_container, text=self.t('about_description'), wraplength=900, font=('Segoe UI', 10))
@@ -10799,34 +11244,39 @@ The data is used by the news filter system to avoid trading during high-impact n
                         import os
                         from datetime import datetime
 
-                        self.root.after(0, lambda: self.update_news_status("Running fetch_economic_calendar.exe..."))
+                        self.root.after(0, lambda: self.update_news_status("Running economic calendar helper..."))
                         self.root.after(0, lambda: self.news_progress_var.set(10))
 
-                        # Resolve the helper relative to the application/source directory,
-                        # not only the process working directory.
-                        candidate_paths = [
-                            str(APP_DIR / "fetch_economic_calendar.py"),
-                            os.path.join(os.path.dirname(__file__), "fetch_economic_calendar.py"),
-                            os.path.join(os.getcwd(), "fetch_economic_calendar.py"),
-                        ]
-                        script_path = next((path for path in candidate_paths if os.path.isfile(path)), None)
+                        is_frozen = getattr(sys, "frozen", False)
+                        script_path = None
+                        if not is_frozen:
+                            candidate_paths = [
+                                str(APP_DIR / "fetch_economic_calendar.py"),
+                                os.path.join(os.path.dirname(__file__), "fetch_economic_calendar.py"),
+                                os.path.join(os.getcwd(), "fetch_economic_calendar.py"),
+                            ]
+                            script_path = next(
+                                (path for path in candidate_paths if os.path.isfile(path)),
+                                None,
+                            )
 
-                        if script_path is None:
-                            # If running as .exe, script won't exist - show message instead
+                        if not is_frozen and script_path is None:
                             error_msg = (
                                 "Economic calendar helper script was not found.\n\n"
                                 "For source runs, place fetch_economic_calendar.py beside "
                                 "Aventa_HFT_Pro_v11_0_2027.py.\n"
-                                "For compiled runs, rebuild the executable with the helper "
-                                "included or run the Python source version."
+                                "For compiled runs, rebuild the executable."
                             )
                             self.root.after(0, lambda: self.update_news_status("⚠️ Feature not available in compiled mode"))
                             self.root.after(0, lambda: self._show_warning("Feature Unavailable", error_msg))
                             self.root.after(0, lambda: self.fetch_news_btn.config(state=tk.NORMAL))
                             return
 
-                        # Build command arguments
-                        cmd = [sys.executable, script_path, "--days", str(days)]
+                        if is_frozen:
+                            cmd = [sys.executable, "--aventa-fetch-economic-calendar"]
+                        else:
+                            cmd = [sys.executable, script_path]
+                        cmd.extend(["--days", str(days)])
 
                         if source != "auto":
                             cmd.extend(["--source", source])
@@ -11145,7 +11595,15 @@ The data is used by the news filter system to avoid trading during high-impact n
 
                 # Program information (concise)
                 self.about_license_text.insert(tk.END, f"{self.t('title')}\n")
-                self.about_license_text.insert(tk.END, f"Version: 10.1\n\n")
+                self.about_license_text.insert(tk.END, f"Version: 11.0\n\n")
+                self.about_license_text.insert(
+                    tk.END,
+                    f"{self.t('build_series')}: {BUILD_SERIES:04d}\n",
+                )
+                self.about_license_text.insert(
+                    tk.END,
+                    f"{self.t('build_datetime')}: {BUILD_TIMESTAMP}\n\n",
+                )
 
                 # License summary (concise)
                 if isinstance(license_data, dict) and license_data.get('status') == 'error':

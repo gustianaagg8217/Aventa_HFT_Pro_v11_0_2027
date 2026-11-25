@@ -41,6 +41,38 @@ def _deal_cash(deal: Any) -> float:
         return 0.0
 
 
+def owned_deal_cashflow(
+    deals: Optional[Sequence[Any]],
+    magic: Optional[int],
+    symbol: Optional[str],
+    known_position_ids: Optional[Iterable[Any]] = None,
+) -> float:
+    """Sum deal cashflows for a bot's Magic Number and symbol."""
+    if magic is None or symbol is None:
+        return 0.0
+
+    deal_list = _as_list(deals)
+    owned_ids = set(_as_list(known_position_ids))
+    for deal in deal_list:
+        if (
+            getattr(deal, 'symbol', None) == symbol
+            and getattr(deal, 'magic', None) == magic
+        ):
+            position_id = _deal_position_id(deal)
+            if position_id is not None:
+                owned_ids.add(position_id)
+
+    return sum(
+        _deal_cash(deal)
+        for deal in deal_list
+        if getattr(deal, 'symbol', None) == symbol
+        and (
+            getattr(deal, 'magic', None) == magic
+            or _deal_position_id(deal) in owned_ids
+        )
+    )
+
+
 def server_day_window(server_time, timezone_name: Optional[str]) -> Tuple[datetime, datetime]:
     """Return the local day start and server timestamp for the supplied broker time."""
     if timezone_name is None or str(timezone_name).strip() == '':

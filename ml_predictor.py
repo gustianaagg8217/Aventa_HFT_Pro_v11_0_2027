@@ -49,6 +49,75 @@ class MLPredictor:
             arr = arr.reshape(1, -1)
         return arr
 
+    @classmethod
+    def prepare_training_data(cls, rates, symbol_info, config: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+        """Build chronological training samples using the predictor's realtime feature schema."""
+        import pandas as pd
+
+        df = pd.DataFrame(rates)
+        required_columns = {'open', 'high', 'low', 'close', 'spread', 'tick_volume'}
+        missing_columns = required_columns.difference(df.columns)
+        if missing_columns:
+            raise ValueError(
+                f"Historical data is missing required columns: {', '.join(sorted(missing_columns))}"
+            )
+
+        point = float(getattr(symbol_info, 'point', 0.0) or 0.0)
+        if not np.isfinite(point) or point <= 0:
+            raise ValueError("Symbol point must be finite and positive for ML training.")
+
+        ema_fast_period = int(config.get('ema_fast_period', 7))
+        ema_slow_period = int(config.get('ema_slow_period', 21))
+        rsi_period = int(config.get('rsi_period', 7))
+        atr_period = int(config.get('atr_period', 14))
+        momentum_period = int(config.get('momentum_period', 5))
+        if ema_fast_period <= 0 or ema_fast_period >= ema_slow_period:
+            raise ValueError("EMA periods must be positive and fast EMA must be below slow EMA.")
+        if min(rsi_period, atr_period, momentum_period) <= 0:
+            raise ValueError("RSI, ATR, and momentum periods must be positive.")
+
+        close = df['close'].astype(float)
+        df['ema_fast'] = close.ewm(span=ema_fast_period, adjust=False).mean()
+        df['ema_slow'] = close.ewm(span=ema_slow_period, adjust=False).mean()
+
+        delta = close.diff()
+        gain = delta.where(delta > 0, 0).rolling(window=rsi_period).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=rsi_period).mean()
+        rs = gain.div(loss.replace(0, np.nan))
+        df['rsi'] = 100 - (100 / (1 + rs))
+        df.loc[(loss == 0) & (gain > 0), 'rsi'] = 100.0
+        df.loc[(loss == 0) & (gain == 0), 'rsi'] = 50.0
+
+        high_low = df['high'].astype(float) - df['low'].astype(float)
+        high_close = (df['high'].astype(float) - close.shift()).abs()
+        low_close = (df['low'].astype(float) - close.shift()).abs()
+        true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+        df['atr'] = true_range.rolling(atr_period).mean()
+        df['momentum'] = close.diff(momentum_period)
+
+        spread_price = df['spread'].astype(float).clip(lower=0) * point
+        df['ask'] = close
+        df['bid'] = df['ask'] - spread_price
+        df['mid_price'] = (df['bid'] + df['ask']) / 2.0
+        df['spread'] = spread_price
+        df['price_velocity'] = close.diff(99) / 100.0
+        df['volatility'] = close.diff().rolling(99).std(ddof=0)
+        signed_volume = np.sign(close - df['open'].astype(float)) * df['tick_volume'].astype(float)
+        df['avg_delta'] = signed_volume.rolling(50).mean()
+        df['trend_score'] = (df['ema_fast'] - df['ema_slow']) / df['ema_slow'].abs().clip(lower=1e-6)
+
+        next_close = close.shift(-1)
+        df['target'] = np.where(next_close.notna(), (next_close > close).astype(float), np.nan)
+        df = df.dropna(subset=[*cls.FEATURE_NAMES, 'target'])
+        if len(df) < 20:
+            raise ValueError(f"Insufficient historical data for ML training: {len(df)} usable samples.")
+
+        features = df[list(cls.FEATURE_NAMES)].to_numpy(dtype=float)
+        labels = df['target'].to_numpy(dtype=int)
+        if not np.isfinite(features).all():
+            raise ValueError("Prepared ML features contain NaN or infinite values.")
+        return features, labels
+
     def train_models(self, X: Union[List, np.ndarray], y: Union[List, np.ndarray]) -> Dict[str, Any]:
         """Train a lightweight directional model from market features and target labels."""
         if X is None or y is None:

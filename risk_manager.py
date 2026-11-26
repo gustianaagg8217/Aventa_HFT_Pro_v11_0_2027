@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 import logging
 import threading  # ✅ FIX #7: Thread safety for daily stats
+import time
 from collections import deque  # ✅ FIX: Import deque
 # Add these imports
 from trade_database import TradeDatabase
@@ -67,8 +68,22 @@ class RiskManager:
         self.risk_per_trade = config.get('risk_per_trade', 0.01)  # 1% of account
         self.use_kelly_criterion = False  # DISABLED for HFT stability
         
+        # Predictive drawdown breaker. Alerts scale position size through
+        # `size_multiplier` (never by overwriting `max_position_size`, which is the
+        # user's configured limit). All thresholds are time based so the result does
+        # not depend on how often the GUI refreshes.
+        self.size_multiplier = 1.0
+        self.dd_velocity_window_sec = float(config.get('dd_velocity_window_sec', 60))
+        self.dd_velocity_level1_pct = float(config.get('dd_velocity_level1_pct', 1.5))
+        self.dd_velocity_level2_pct = float(config.get('dd_velocity_level2_pct', 3.0))
+        self.size_multiplier_level1 = float(config.get('size_multiplier_level1', 0.70))
+        self.size_multiplier_level2 = float(config.get('size_multiplier_level2', 0.40))
+        self.size_restore_after_sec = float(config.get('size_restore_after_sec', 1800))
+        self._dd_samples = deque()  # (timestamp, drawdown %) inside the rolling window
+        self._last_alert_ts = None
+
         # Trading state
-        self.trade_history: List[TradeRecord] = deque(maxlen=10000)  # Keep last 10k trades only
+        self.trade_history: deque = deque(maxlen=10000)  # Keep last 10k trades only
         self.daily_pnl = 0.0
         self.daily_trades = 0
         self.daily_volume = 0.0
@@ -142,6 +157,9 @@ class RiskManager:
                 self.drawdown_velocity = 0.0
                 self.warning_level_1_triggered = False
                 self.warning_level_2_triggered = False
+                self.size_multiplier = 1.0
+                self._dd_samples.clear()
+                self._last_alert_ts = None
 
                 if self.circuit_breaker_triggered:
                     logger.warning(f"✓ Circuit breaker RESET for new day")
@@ -160,58 +178,100 @@ class RiskManager:
                     f"⚠️ Cannot initialize daily values (balance={current_account_balance})"
                 )
     
-    def check_predictive_circuit_breaker(self, current_drawdown: float) -> Tuple[bool, Optional[str]]:
+    @property
+    def effective_max_position_size(self) -> float:
+        """Configured limit scaled by the predictive breaker.
+
+        Never drops below the minimum lot (or the configured limit, if that is
+        already smaller), so an alert can reduce size but never silently lock the
+        bot out of trading.
+        """
+        base = float(self.max_position_size)
+        return max(base * self.size_multiplier, min(base, 0.01))
+
+    def check_predictive_circuit_breaker(self, current_drawdown: float,
+                                         now: Optional[float] = None) -> Tuple[bool, Optional[str]]:
         """
         ✅ PREDICTIVE: Detect if drawdown is accelerating (BEFORE hitting limit)
-        Prevents rapid losses by detecting the trend early
-        
+
+        Velocity = how many drawdown percentage points were added inside the rolling
+        window (`dd_velocity_window_sec`, default 60 s), measured from the lowest
+        drawdown seen in that window. It depends on elapsed time, not on how often
+        this method is called.
+
+        Level 1 / Level 2 set `size_multiplier` (0.70 / 0.40 by default). The multiplier
+        is only ever lowered to the new level (never multiplied again), is restored after
+        `size_restore_after_sec` without a new alert, and is reset on a new trading day.
+        `max_position_size` itself is never modified.
+
+        Args:
+            current_drawdown: current daily drawdown in percent
+            now: epoch seconds, injectable for tests (defaults to time.time())
+
         Returns:
-            Tuple[should_trigger, warning_message]
-            - should_trigger: True if need to stop trading
-            - warning_message: Description of the warning
+            Tuple[ok, warning_message]
+            - ok: False when an alert fired on this call, True otherwise
+            - warning_message: Description of the alert, or None
         """
-        # Track drawdown history (last 20 observations)
+        now = time.time() if now is None else float(now)
+
+        # Keep the last 20 observations for display/diagnostics
         self.drawdown_history.append(current_drawdown)
         if len(self.drawdown_history) > 20:
             self.drawdown_history.pop(0)
-        
-        # Calculate velocity (rate of change)
-        if len(self.drawdown_history) >= 2:
-            self.drawdown_velocity = (self.drawdown_history[-1] - self.drawdown_history[-2])
-        
-        # Level 1 Warning: Drawdown increasing by >1.5% per update (moderate acceleration)
-        if self.drawdown_velocity > 1.5 and not self.warning_level_1_triggered:
-            logger.warning(f"⚠️ DRAWDOWN ALERT LEVEL 1: Velocity {self.drawdown_velocity:.2f}%/update")
-            logger.warning(f"   Current DD: {current_drawdown:.2f}% | Velocity: {self.drawdown_velocity:.2f}%")
-            
+
+        # Rolling time window
+        self._dd_samples.append((now, current_drawdown))
+        while self._dd_samples and now - self._dd_samples[0][0] > self.dd_velocity_window_sec:
+            self._dd_samples.popleft()
+        lowest_in_window = min(drawdown for _, drawdown in self._dd_samples)
+        self.drawdown_velocity = max(0.0, current_drawdown - lowest_in_window)
+        velocity = self.drawdown_velocity
+        window = self.dd_velocity_window_sec
+
+        # Restore size once things have been calm for long enough
+        if (self.size_multiplier < 1.0
+                and self._last_alert_ts is not None
+                and now - self._last_alert_ts >= self.size_restore_after_sec):
+            self.size_multiplier = 1.0
+            self._last_alert_ts = None
+            logger.info("✅ Predictive breaker cooldown elapsed - position size restored")
+
+        # Level 2 (critical) is checked first so it is reachable on a single big jump
+        if velocity > self.dd_velocity_level2_pct and not self.warning_level_2_triggered:
+            logger.critical(f"🚨 DRAWDOWN ALERT LEVEL 2 (CRITICAL): +{velocity:.2f}% in {window:.0f}s")
+            logger.critical(f"   Current DD: {current_drawdown:.2f}%")
+
             self.warning_level_1_triggered = True
-            self.warning_level_2_triggered = False
-            
-            # Auto-reduce position size by 30%
-            self.max_position_size *= 0.70
-            logger.info(f"📉 Position size reduced to {self.max_position_size:.2f} lots")
-            
-            return False, f"Drawdown accelerating: {self.drawdown_velocity:.2f}%/update (Level 1)"
-        
-        # Level 2 Warning: Drawdown increasing by >3% per update (critical acceleration)
-        if self.drawdown_velocity > 3.0 and not self.warning_level_2_triggered:
-            logger.critical(f"🚨 DRAWDOWN ALERT LEVEL 2 (CRITICAL): Velocity {self.drawdown_velocity:.2f}%/update")
-            logger.critical(f"   Current DD: {current_drawdown:.2f}% | Velocity: {self.drawdown_velocity:.2f}%")
-            
             self.warning_level_2_triggered = True
-            
-            # Auto-reduce position size by 60%
-            self.max_position_size *= 0.40
-            logger.info(f"📉 EMERGENCY: Position size reduced to {self.max_position_size:.2f} lots")
-            
-            # Consider closing all positions
-            return False, f"CRITICAL drawdown velocity: {self.drawdown_velocity:.2f}%/update (Level 2)"
-        
-        # Reset warnings if velocity calms down
-        if self.drawdown_velocity < 0.5:
+            self.size_multiplier = min(self.size_multiplier, self.size_multiplier_level2)
+            self._last_alert_ts = now
+            logger.info(
+                f"📉 EMERGENCY: size multiplier {self.size_multiplier:.2f} "
+                f"(max {self.effective_max_position_size:.2f} lots)"
+            )
+            return False, f"CRITICAL drawdown velocity: +{velocity:.2f}% in {window:.0f}s (Level 2)"
+
+        if (velocity > self.dd_velocity_level1_pct
+                and not self.warning_level_1_triggered
+                and not self.warning_level_2_triggered):
+            logger.warning(f"⚠️ DRAWDOWN ALERT LEVEL 1: +{velocity:.2f}% in {window:.0f}s")
+            logger.warning(f"   Current DD: {current_drawdown:.2f}%")
+
+            self.warning_level_1_triggered = True
+            self.size_multiplier = min(self.size_multiplier, self.size_multiplier_level1)
+            self._last_alert_ts = now
+            logger.info(
+                f"📉 Size multiplier {self.size_multiplier:.2f} "
+                f"(max {self.effective_max_position_size:.2f} lots)"
+            )
+            return False, f"Drawdown accelerating: +{velocity:.2f}% in {window:.0f}s (Level 1)"
+
+        # Re-arm the alerts once the drawdown stops rising
+        if velocity < 0.5:
             self.warning_level_1_triggered = False
             self.warning_level_2_triggered = False
-        
+
         return True, None
     
     def check_risk_limits(self, account_balance: float = 0.0) -> Tuple[bool, str]:
@@ -324,10 +384,11 @@ class RiskManager:
             self.check_daily_target_profit()
         
         # Update statistics
+        # total_loss is stored as a positive magnitude (same convention as record_trade)
         if trade_pnl > 0:
             self.wins += 1
             self.total_profit += trade_pnl
-        else:
+        elif trade_pnl < 0:
             self.losses += 1
             self.total_loss += abs(trade_pnl)
 
@@ -358,8 +419,8 @@ class RiskManager:
         # Adjust by signal confidence
         position_size *= signal_confidence
         
-        # Apply limits
-        position_size = max(0.01, min(position_size, self.max_position_size))
+        # Apply limits (configured limit scaled by the predictive breaker)
+        position_size = max(0.01, min(position_size, self.effective_max_position_size))
         
         # Round to valid lot size
         position_size = round(max(0.01, position_size), 2)
@@ -446,8 +507,9 @@ class RiskManager:
             return False, f"Consecutive loss limit reached: {current_consec_losses}/{max_consecutive_losses}"
 
         # Check volume
-        if volume > self.max_position_size:
-            return False, f"Volume exceeds limit: {volume} > {self.max_position_size}"
+        effective_limit = self.effective_max_position_size
+        if volume > effective_limit + 1e-9:
+            return False, f"Volume exceeds limit: {volume} > {effective_limit:.2f}"
         
         if volume < 0.01:
             return False, "Volume too small"
@@ -469,7 +531,7 @@ class RiskManager:
             self.total_profit += trade.profit
         elif trade.profit < 0:
             self.losses += 1
-            self.total_loss += trade.profit
+            self.total_loss += abs(trade.profit)  # positive magnitude, same as update_pnl
         
         # Note: Drawdown is now calculated in get_risk_metrics based on actual account balance
         
@@ -701,7 +763,8 @@ class RiskManager:
         
         # Calculate Sharpe ratio (simplified)
         if len(self.trade_history) > 10:
-            returns = [t.profit / account_balance for t in self.trade_history[-100:] if account_balance > 0]
+            # trade_history is a deque and cannot be sliced directly
+            returns = [t.profit / account_balance for t in list(self.trade_history)[-100:] if account_balance > 0]
             if returns:
                 sharpe_ratio = np.mean(returns) / (np.std(returns) + 1e-10) * np.sqrt(252)
             else:
@@ -741,9 +804,28 @@ class RiskManager:
         """Get comprehensive trading summary"""
         total_trades = self.wins + self.losses
 
+        # total_loss is a positive magnitude, so net = profit - loss
+        summary = {
+            'total_trades': total_trades,
+            'wins': self.wins,
+            'losses': self.losses,
+            'win_rate': self.wins / max(total_trades, 1),
+            'total_profit': self.total_profit,
+            'total_loss': self.total_loss,
+            'net_profit': self.total_profit - self.total_loss,
+            'profit_factor': self.total_profit / self.total_loss if self.total_loss > 0 else 0,
+            'daily_pnl': self.daily_pnl,
+            'daily_trades': self.daily_trades,
+            'current_drawdown': self.current_drawdown,
+            'circuit_breaker_triggered': self.circuit_breaker_triggered,
+            'trading_enabled': self.trading_enabled,
+            'size_multiplier': self.size_multiplier,
+            'effective_max_position_size': self.effective_max_position_size,
+        }
+
         # ✅ NEW: Add database stats
         try:
-            db_stats = self.db.get_daily_stats(self.bot_id)
+            db_stats = self.db.get_daily_stats(self.bot_id) or {}
             summary.update({
                 'db_total_trades': db_stats.get('total_trades', 0),
                 'db_win_rate': db_stats.get('win_rate', 0),
@@ -751,28 +833,10 @@ class RiskManager:
             })
         except Exception as e:
             logger.error(f"Failed to get DB stats:  {e}")
-        
+
         return summary
 
-        """"     
-        return {
-            'total_trades': total_trades,
-            'wins': self.wins,
-            'losses': self.losses,
-            'win_rate': self.wins / max(total_trades, 1),
-            'total_profit': self.total_profit,
-            'total_loss': self.total_loss,
-            'net_profit': self.total_profit + self.total_loss,
-            'profit_factor': self.total_profit / abs(self.total_loss) if self.total_loss != 0 else 0,
-            'daily_pnl': self.daily_pnl,
-            'daily_trades': self.daily_trades,
-            'current_drawdown': self.current_drawdown,
-            'circuit_breaker_triggered': self.circuit_breaker_triggered,
-            'trading_enabled': self.trading_enabled,
-        }
-        """   
-    
-    
+
     def export_trade_history(self, filename: str = "trade_history.csv"):
         """Export trade history to CSV"""
         if len(self.trade_history) == 0:

@@ -249,6 +249,7 @@ class UltraLowLatencyEngine:
         self.ppo_trade_start_time = 0.0
         self.ppo_entry_ml_confidence = 0.0
         self.ppo_last_sl = 0.0
+        self.ppo_entry_tp = 0.0  # original TP, kept stable while the SL is moved
         
         # Exit ML state tracking
         self.exit_ml_last_check_time = 0.0
@@ -3909,6 +3910,7 @@ class UltraLowLatencyEngine:
                     elif self.ml_predictor and hasattr(self.ml_predictor, 'last_confidence'):
                         self.ppo_entry_ml_confidence = self.ml_predictor.last_confidence
                     self.ppo_last_sl = signal.stop_loss
+                    self.ppo_entry_tp = signal.take_profit
                 
                 # Exit ML initialization
                 if self.exit_ml_predictor:
@@ -4022,6 +4024,7 @@ class UltraLowLatencyEngine:
                     
                     # Store initial SL
                     self.ppo_last_sl = signal.stop_loss
+                    self.ppo_entry_tp = signal.take_profit
                     
                     logger.info(f"🤖 PPO initialized: Entry confidence={self.ppo_entry_ml_confidence:.3f}, SL={self.ppo_last_sl:.5f}")
                 
@@ -4472,7 +4475,13 @@ class UltraLowLatencyEngine:
                                     entry_price=self.position_price,
                                     current_price=current_price,
                                     stop_loss=self.ppo_last_sl,
-                                    take_profit=self.position_price + (self.position_price - self.ppo_last_sl) * self.config.get('risk_management_rr_ratio', 3.0)
+                                    # Original TP: deriving it from the (moving) SL gives the
+                                    # wrong target once the SL has been trailed.
+                                    take_profit=self.ppo_entry_tp or (
+                                        self.position_price + (self.position_price - self.ppo_last_sl)
+                                        * self.config.get('risk_management_rr_ratio', 3.0)
+                                    ),
+                                    direction=self.position_type,
                                 )
                                 
                                 # Get PPO action
@@ -4928,6 +4937,10 @@ class UltraLowLatencyEngine:
             if position is None:
                 return False
             
+            symbol_info = mt5.symbol_info(self.symbol)
+            if symbol_info is not None:
+                new_sl = round(float(new_sl), int(symbol_info.digits))
+
             # Prepare modify request
             request = {
                 "action": mt5.TRADE_ACTION_SLTP,

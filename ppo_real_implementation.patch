@@ -1,0 +1,2505 @@
+diff --git a/Aventa_HFT_Pro_v11_0_2027.py b/Aventa_HFT_Pro_v11_0_2027.py
+index a227def..80d8d69 100644
+--- a/Aventa_HFT_Pro_v11_0_2027.py
++++ b/Aventa_HFT_Pro_v11_0_2027.py
+@@ -12341,7 +12341,7 @@ The data is used by the news filter system to avoid trading during high-impact n
+                 messagebox.showerror("Error", error_msg)
+         
+         def train_ppo_model(self):
+-            """Train PPO model using historical data and save to models/ppo_agent.pth"""
++            """Train PPO on simulated trades over MT5 bars; save to models/ppo_agent.pth (validated on held-out bars)"""
+             try:
+                 # Validate active bot
+                 if not self.active_bot_id or self.active_bot_id not in self.bots:
+@@ -12360,7 +12360,7 @@ The data is used by the news filter system to avoid trading during high-impact n
+                 symbol = config['symbol']
+ 
+                 self.log_ml_message(f"🤖 [{bot_id}] Starting PPO Model Training for {symbol}", "INFO")
+-                self.log_ml_message("Training with historical trade data...", "INFO")
++                self.log_ml_message("Training PPO on simulated trades from MT5 bars...", "INFO")
+ 
+                 # Reset progress
+                 self.training_progress_var.set(0)
+@@ -12369,107 +12369,113 @@ The data is used by the news filter system to avoid trading during high-impact n
+                     try:
+                         # Import PPO components
+                         from ppo_agent import PPOTrainer
+-                        from train_ppo_model import collect_historical_trades
+                         from datetime import datetime
+-
+-                        self.root.after(0, lambda: self.log_ml_message("📊 Collecting historical trade data...", "INFO"))
+-                        self.root.after(0, lambda: self.training_progress_var.set(10))
+-
+-                        # Try to collect real historical trades first
+-                        trades_df = collect_historical_trades(
+-                            symbol,
+-                            days=30,
+-                            trade_db=self.trade_db,
+-                            bot_id=bot_id,
+-                        )
+-
+-                        if trades_df.empty or len(trades_df) < 50:
++                        import json
++                        import MetaTrader5 as mt5_data
++                        from config_manager import timeframe_to_minutes
++
++                        # PPO is trained on market bars. The trade table cannot reconstruct
++                        # entries (trade_type is always CLOSE and duration is 0), so training
++                        # simulates trades on historical bars instead.
++                        timeframe_name = str(config.get('ppo_train_timeframe', 'M1'))
++                        bars_wanted = int(config.get('ppo_train_bars', 60000))
++                        bar_seconds = timeframe_to_minutes(timeframe_name) * 60.0
++                        self.root.after(0, lambda: self.log_ml_message(
++                            f"📊 Downloading up to {bars_wanted} {timeframe_name} bars for {symbol}...", "INFO"))
++                        self.root.after(0, lambda: self.training_progress_var.set(5))
++
++                        # initialize() is idempotent. Do not call shutdown() here: other running
++                        # bots in this process share the same MT5 connection.
++                        if not mt5_data.initialize():
++                            raise RuntimeError("MT5 initialization failed")
++                        rates = mt5_data.copy_rates_from_pos(
++                            symbol, self._get_mt5_timeframe_code(timeframe_name), 1, bars_wanted)
++                        symbol_info = mt5_data.symbol_info(symbol)
++                        spread_cost = (float(symbol_info.spread) * float(symbol_info.point)
++                                       if symbol_info else 0.0)
++
++                        min_bars = 5000
++                        if rates is None or len(rates) < min_bars:
++                            found = 0 if rates is None else len(rates)
+                             message = (
+-                                f"PPO training needs at least 50 completed {symbol} trades "
+-                                f"for {bot_id} in the last 30 days; found {len(trades_df)}. "
+-                                "Market candles used for ML training do not count as trades. "
+-                                "No synthetic data was used."
++                                f"PPO training needs at least {min_bars} {timeframe_name} bars of "
++                                f"{symbol}; MT5 returned {found}. Scroll the chart back (or raise the "
++                                "terminal's max bars) so more history is downloaded, then retry."
+                             )
+                             self.root.after(0, lambda: self.log_ml_message(message, "ERROR"))
+                             self.root.after(0, lambda: self.training_progress_var.set(0))
+                             self.root.after(0, lambda: messagebox.showerror("Training unavailable", message))
+                             return
+ 
+-                        self.root.after(0, lambda: self.log_ml_message(f"✅ Collected {len(trades_df)} trades for training", "SUCCESS"))
+-                        self.root.after(0, lambda: self.training_progress_var.set(30))
++                        self.root.after(0, lambda: self.log_ml_message(
++                            f"✅ Downloaded {len(rates)} bars (spread cost {spread_cost:.5f})", "SUCCESS"))
++                        self.root.after(0, lambda: self.training_progress_var.set(10))
+ 
+-                        # Initialize PPO trainer with bot config
+-                        self.root.after(0, lambda: self.log_ml_message("🧠 Initializing PPO Trainer...", "INFO"))
+-                        trainer = PPOTrainer(config)
+-                        self.root.after(0, lambda: self.training_progress_var.set(50))
++                        last_logged_decile = [-1]
++
++                        def on_progress(fraction, text):
++                            self.root.after(0, lambda: self.training_progress_var.set(10 + 80 * fraction))
++                            decile = int(fraction * 10)
++                            if decile != last_logged_decile[0]:
++                                last_logged_decile[0] = decile
++                                self.root.after(0, lambda: self.log_ml_message(f"🧠 {text}", "INFO"))
+ 
+-                        # Train the model
++                        trainer = PPOTrainer(config)
+                         self.root.after(0, lambda: self.log_ml_message("🚀 Starting PPO training...", "INFO"))
+                         start_time = datetime.now()
+-
+-                        if not trainer.train_from_historical_trades(trades_df):
+-                            message = (
+-                                "This build does not include a trained PPO optimization backend; "
+-                                "no model was saved."
+-                            )
+-                            self.root.after(0, lambda: self.log_ml_message(message, "ERROR"))
+-                            self.root.after(0, lambda: self.training_progress_var.set(0))
+-                            self.root.after(0, lambda: messagebox.showerror("Training unavailable", message))
+-                            return
+-
++                        report = trainer.train_from_bars(
++                            rates['open'], rates['high'], rates['low'], rates['close'],
++                            bar_seconds=bar_seconds, symbol=symbol, spread_cost=spread_cost,
++                            progress_cb=on_progress)
+                         training_time = datetime.now() - start_time
+-                        self.root.after(0, lambda: self.training_progress_var.set(90))
++                        self.root.after(0, lambda: self.training_progress_var.set(92))
+ 
+-                        # Create models directory if it doesn't exist
+                         models_dir = "models"
+-                        if not os.path.exists(models_dir):
+-                            os.makedirs(models_dir)
+-                            self.root.after(0, lambda: self.log_ml_message(f"📁 Created models directory: {models_dir}", "INFO"))
+-
+-                        # Save model to models/ppo_agent.pth
++                        os.makedirs(models_dir, exist_ok=True)
+                         model_path = os.path.join(models_dir, "ppo_agent.pth")
+-                        
+-                        # Update agent's model path temporarily for saving
+-                        original_path = trainer.agent.model_path
+-                        trainer.agent.model_path = model_path
+-                        if not trainer.agent.save_model():
++                        if not trainer.agent.save_model(model_path):
+                             raise RuntimeError("PPO trainer did not save a trained model.")
+-                        trainer.agent.model_path = original_path  # Restore original path
+ 
+                         self.root.after(0, lambda: self.training_progress_var.set(100))
+                         self.root.after(0, lambda: self.log_ml_message(f"💾 Model saved to: {model_path}", "SUCCESS"))
+                         self.root.after(0, lambda: self.log_ml_message(f"⏱️ Training completed in {training_time}", "INFO"))
+-                        self.root.after(0, lambda: self.log_ml_message("🎉 PPO Model Training Completed Successfully!", "SUCCESS"))
+-
+-                        # Update PPO model path in GUI
+                         self.root.after(0, lambda: self.ppo_model_path_var.set(model_path))
+ 
+-                        # Save training summary
++                        evaluation = report.evaluation
++                        level = "SUCCESS" if report.passed else "WARNING"
++                        self.root.after(0, lambda: self.log_ml_message(
++                            f"📊 Held-out check ({evaluation.get('n_episodes', 0)} simulated trades): "
++                            f"{report.reason}", level))
++
+                         summary = {
+                             'training_date': datetime.now().isoformat(),
+-                            'symbol': symbol,
+                             'bot_id': bot_id,
+-                            'num_trades': len(trades_df),
+-                            'training_time_seconds': training_time.total_seconds(),
+                             'model_path': model_path,
+-                            'data_source': 'real'
++                            'data_source': f'MT5 {timeframe_name} bars (simulated trades)',
++                            'training_time_seconds': training_time.total_seconds(),
++                            **report.to_dict(),
+                         }
+-
+-                        import json
+                         summary_path = os.path.join(models_dir, "ppo_training_summary.json")
+                         with open(summary_path, 'w') as f:
+                             json.dump(summary, f, indent=2, default=str)
+-
+                         self.root.after(0, lambda: self.log_ml_message(f"📊 Training summary saved to: {summary_path}", "INFO"))
+ 
+-                        # Show success message
+-                        self.root.after(0, lambda: messagebox.showinfo("Success",
+-                            f"🤖 PPO Model Training Completed!\n\n"
+-                            f"Bot: {bot_id}\n"
+-                            f"Symbol: {symbol}\n"
+-                            f"Trades: {len(trades_df)}\n"
+-                            f"Model: {model_path}\n\n"
+-                            f"Ready for position management!"))
++                        if report.passed:
++                            self.root.after(0, lambda: messagebox.showinfo(
++                                "PPO trained and validated",
++                                f"Bot: {bot_id}\nSymbol: {symbol}\nBars: {report.n_bars}\n"
++                                f"Model: {model_path}\n\n{report.reason}\n\n"
++                                "Shadow mode is ON by default: PPO decisions are only logged. "
++                                "Set ppo_shadow_mode to false in this bot's config to let PPO "
++                                "manage positions."))
++                        else:
++                            self.root.after(0, lambda: messagebox.showwarning(
++                                "PPO trained but NOT validated",
++                                f"The model was saved to {model_path} but will NOT be loaded by the "
++                                f"bot, because it did not prove itself on held-out data:\n\n"
++                                f"{report.reason}\n\n"
++                                "This is the safety check working, not an error. More data or a "
++                                "different timeframe may help."))
+ 
+                     except Exception as e:
+                         error_msg = str(e)
+diff --git a/aventa_hft_core.py b/aventa_hft_core.py
+index 918207f..68f9e68 100644
+--- a/aventa_hft_core.py
++++ b/aventa_hft_core.py
+@@ -249,6 +249,7 @@ class UltraLowLatencyEngine:
+         self.ppo_trade_start_time = 0.0
+         self.ppo_entry_ml_confidence = 0.0
+         self.ppo_last_sl = 0.0
++        self.ppo_entry_tp = 0.0  # original TP, kept stable while the SL is moved
+         
+         # Exit ML state tracking
+         self.exit_ml_last_check_time = 0.0
+@@ -3909,6 +3910,7 @@ class UltraLowLatencyEngine:
+                     elif self.ml_predictor and hasattr(self.ml_predictor, 'last_confidence'):
+                         self.ppo_entry_ml_confidence = self.ml_predictor.last_confidence
+                     self.ppo_last_sl = signal.stop_loss
++                    self.ppo_entry_tp = signal.take_profit
+                 
+                 # Exit ML initialization
+                 if self.exit_ml_predictor:
+@@ -4022,6 +4024,7 @@ class UltraLowLatencyEngine:
+                     
+                     # Store initial SL
+                     self.ppo_last_sl = signal.stop_loss
++                    self.ppo_entry_tp = signal.take_profit
+                     
+                     logger.info(f"🤖 PPO initialized: Entry confidence={self.ppo_entry_ml_confidence:.3f}, SL={self.ppo_last_sl:.5f}")
+                 
+@@ -4472,7 +4475,13 @@ class UltraLowLatencyEngine:
+                                     entry_price=self.position_price,
+                                     current_price=current_price,
+                                     stop_loss=self.ppo_last_sl,
+-                                    take_profit=self.position_price + (self.position_price - self.ppo_last_sl) * self.config.get('risk_management_rr_ratio', 3.0)
++                                    # Original TP: deriving it from the (moving) SL gives the
++                                    # wrong target once the SL has been trailed.
++                                    take_profit=self.ppo_entry_tp or (
++                                        self.position_price + (self.position_price - self.ppo_last_sl)
++                                        * self.config.get('risk_management_rr_ratio', 3.0)
++                                    ),
++                                    direction=self.position_type,
+                                 )
+                                 
+                                 # Get PPO action
+@@ -4928,6 +4937,10 @@ class UltraLowLatencyEngine:
+             if position is None:
+                 return False
+             
++            symbol_info = mt5.symbol_info(self.symbol)
++            if symbol_info is not None:
++                new_sl = round(float(new_sl), int(symbol_info.digits))
++
+             # Prepare modify request
+             request = {
+                 "action": mt5.TRADE_ACTION_SLTP,
+diff --git a/config_manager.py b/config_manager.py
+index 244ba81..357e9e7 100644
+--- a/config_manager.py
++++ b/config_manager.py
+@@ -98,7 +98,14 @@ class ConfigManager:
+         'ppo_model_path': 'models/ppo_agent.pth',
+         'ppo_action_interval': 60,
+         'ppo_max_position_age': 3600,
+-        
++        # Real PPO (ppo_agent.py). Trained on market bars; see ppo_env.py for the rules.
++        'ppo_shadow_mode': True,        # True: decisions are logged only, never executed
++        'ppo_require_validation': True, # refuse models that did not beat the baselines held-out
++        'ppo_train_timeframe': 'M1',    # should match ppo_action_interval (60 s -> M1)
++        'ppo_train_bars': 60000,        # bars downloaded from MT5 for training
++        'ppo_train_timesteps': 200000,  # environment steps of PPO training
++        'ppo_train_sl_atr': 1.75,       # typical SL distance in ATR, for simulated entries
++
+         # PPO Configuration (Legacy - kept for compatibility)
+         'enable_ppo': False,
+         'ppo_enabled': False,  # Alternative name
+diff --git a/ppo_agent.py b/ppo_agent.py
+index b79d276..e9007e0 100644
+--- a/ppo_agent.py
++++ b/ppo_agent.py
+@@ -1,26 +1,65 @@
+-"""Compatibility module for PPO-based position management.
++"""PPO position manager: trained on simulated trades, used live by the engine.
+ 
+-This project expects a lightweight PPO implementation with a predictable API:
+-- PPOTradeState
+-- PPOAgent
+-- PPOTrainer
++Public API kept from the old compatibility module so the engine and GUI keep working:
++``PPOTradeState``, ``PPOActionResult``, ``PPOAgent`` (``predict`` / ``load_model`` /
++``save_model`` / ``evaluate``) and ``PPOTrainer``.
+ 
+-The app uses the module only to avoid crash when a full RL stack is unavailable.
+-The implementation here is intentionally lightweight but compatible with the GUI.
++What is different from the old stub
++-----------------------------------
++* It really learns (``ppo_nn.py``, numpy only: no PyTorch needed).
++* Training uses a bar-by-bar simulator (``ppo_env.py``) because the trade table cannot
++  reconstruct entries (``trade_type`` is always ``CLOSE`` and ``duration`` is 0).
++* A model is only trusted when it beats plain HOLD on held-out bars with 95% confidence
++  (``validation_gate``). ``load_model`` refuses unvalidated models unless
++  ``ppo_require_validation`` is false.
++* ``ppo_shadow_mode`` (default **true**): decisions are computed and logged but never
++  executed, until you set it to false.
++* Models are plain ``.npz`` arrays plus JSON metadata, loaded with ``allow_pickle=False``.
+ """
+ 
+ from __future__ import annotations
+ 
++import json
++import logging
++import math
+ import os
+-import pickle
++import time
++from collections import deque
+ from dataclasses import dataclass, field
++from datetime import datetime
+ from pathlib import Path
+-from typing import Any, Dict, Iterable, List, Optional, Tuple
++from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
++
++import numpy as np
++
++from ppo_env import (
++    ACTION_NAMES,
++    BREAKEVEN,
++    CLOSE,
++    HOLD,
++    N_ACTIONS,
++    OBS_DIM,
++    TRAIL,
++    ManagementParams,
++    TradeManagementEnv,
++    action_mask,
++    build_features,
++    direction_sign,
++    evaluate_policy,
++    plan_action,
++    prepare_bars,
++    validation_gate,
++)
++from ppo_nn import MLP, PPOHyper, masked_softmax, train_ppo
++
++logger = logging.getLogger(__name__)
++
++MODEL_FORMAT = "aventa_ppo_np_v1"
+ 
+ 
+ @dataclass
+ class PPOTradeState:
+-    """Simple state representation used by the HFT engine."""
++    """State handed over by the engine. ``direction`` is 'BUY' or 'SELL'."""
+ 
+     symbol: str = ""
+     price: float = 0.0
+@@ -36,37 +75,25 @@ class PPOTradeState:
+     features: List[float] = field(default_factory=list)
+     floating_pnl: float = 0.0
+     price_distance_from_entry: float = 0.0
+-    current_volatility: float = 0.0
+-    time_in_trade: float = 0.0
++    current_volatility: float = 0.0   # ATR in price units
++    time_in_trade: float = 0.0        # seconds
+     ml_confidence: float = 0.0
+     market_regime: int = 1
+     entry_price: float = 0.0
+     current_price: float = 0.0
+-    stop_loss: float = 0.0
+-    take_profit: float = 0.0
++    stop_loss: float = 0.0            # current SL
++    take_profit: float = 0.0          # original TP
++    direction: str = ""
+ 
+     def as_vector(self) -> List[float]:
+         base = [
+-            float(self.price),
+-            float(self.bid),
+-            float(self.ask),
+-            float(self.signal_strength),
+-            float(self.volatility),
+-            float(self.position_age),
+-            float(self.equity),
+-            float(self.balance),
+-            float(self.pnl),
+-            float(self.risk_level),
+-            float(self.floating_pnl),
+-            float(self.price_distance_from_entry),
+-            float(self.current_volatility),
+-            float(self.time_in_trade),
+-            float(self.ml_confidence),
+-            float(self.market_regime),
+-            float(self.entry_price),
+-            float(self.current_price),
+-            float(self.stop_loss),
+-            float(self.take_profit),
++            float(self.price), float(self.bid), float(self.ask),
++            float(self.signal_strength), float(self.volatility), float(self.position_age),
++            float(self.equity), float(self.balance), float(self.pnl), float(self.risk_level),
++            float(self.floating_pnl), float(self.price_distance_from_entry),
++            float(self.current_volatility), float(self.time_in_trade), float(self.ml_confidence),
++            float(self.market_regime), float(self.entry_price), float(self.current_price),
++            float(self.stop_loss), float(self.take_profit),
+         ]
+         return base + list(self.features)
+ 
+@@ -76,86 +103,306 @@ class PPOActionResult:
+     action_taken: int = 0
+     confidence: float = 0.0
+     reason: str = "model unavailable"
++    new_sl: Optional[float] = None
++    shadow: bool = False
++
++
++@dataclass
++class TrainingReport:
++    passed: bool
++    reason: str
++    n_bars: int
++    n_train_bars: int
++    total_timesteps: int
++    train_seconds: float
++    final_train_mean_r: float
++    evaluation: Dict[str, Any]
++    seed: int
++    symbol: str = ""
++    bar_seconds: float = 60.0
++
++    def to_dict(self) -> Dict[str, Any]:
++        return {
++            "passed": self.passed,
++            "reason": self.reason,
++            "n_bars": self.n_bars,
++            "n_train_bars": self.n_train_bars,
++            "total_timesteps": self.total_timesteps,
++            "train_seconds": self.train_seconds,
++            "final_train_mean_r": self.final_train_mean_r,
++            "evaluation": self.evaluation,
++            "seed": self.seed,
++            "symbol": self.symbol,
++            "bar_seconds": self.bar_seconds,
++        }
+ 
+ 
+ class PPOAgent:
+-    """Fallback PPO agent used when the full RL library is not installed."""
++    """Greedy policy over a masked action set, with shadow mode and a trained-horizon guard."""
+ 
+     def __init__(self, config: Optional[Dict[str, Any]] = None, model_path: Optional[str] = None):
+-        self.config = config or {}
++        self.config = dict(config or {})
+         self.model_path = model_path or self.config.get("ppo_model_path", "models/ppo_agent.pth")
++        self.shadow = bool(self.config.get("ppo_shadow_mode", True))
++        self.require_validation = bool(self.config.get("ppo_require_validation", True))
+         self.is_trained = False
++        self.validated = False
+         self.training_history: List[Dict[str, Any]] = []
+         self.last_action = 0
++        self.params = ManagementParams.from_config(self.config)
++        self.bar_seconds = 60.0
++        self.meta: Dict[str, Any] = {}
++        self._policy: Optional[MLP] = None
++        self._hist: deque = deque(maxlen=64)
++        self._trade_key: Optional[Tuple[int, float]] = None
++        self._last_time_in_trade = -1.0
+ 
+-    def train(self, trades: Optional[Iterable[Dict[str, Any]]] = None) -> bool:
+-        trade_count = len(list(trades)) if trades is not None else 0
+-        self.is_trained = False
+-        self.training_history.append({
+-            "status": "unavailable",
+-            "trades_seen": trade_count,
+-            "error": "This compatibility policy does not implement PPO optimization.",
+-        })
+-        return False
+-
+-    def predict(self, state: Any) -> PPOActionResult:
+-        if not self.is_trained or state is None:
+-            self.last_action = 0
+-            return PPOActionResult(reason="trained PPO policy unavailable; holding position")
+-
+-        self.last_action = 0
+-        return PPOActionResult(reason="policy inference unavailable; holding position")
++    # ------------------------------------------------------------------ persistence
++    def _install(self, policy: MLP, params: ManagementParams, bar_seconds: float,
++                 meta: Dict[str, Any], validated: bool) -> None:
++        self._policy = policy
++        self.params = params
++        self.bar_seconds = float(bar_seconds)
++        self.meta = meta
++        self.validated = bool(validated)
++        self.is_trained = True
+ 
+     def save_model(self, path: Optional[str] = None) -> bool:
+-        if not self.is_trained:
++        if not self.is_trained or self._policy is None:
+             raise RuntimeError("Cannot save an untrained PPO model.")
+         target = Path(path or self.model_path)
+         target.parent.mkdir(parents=True, exist_ok=True)
+-        payload = {
+-            "is_trained": self.is_trained,
+-            "training_history": self.training_history,
+-            "last_action": self.last_action,
+-            "config": self.config,
+-            "type": "fallback_ppo_agent",
+-        }
+-        with open(target, "wb") as f:
+-            pickle.dump(payload, f)
++        meta = dict(self.meta)
++        meta.update({
++            "format": MODEL_FORMAT,
++            "obs_dim": OBS_DIM,
++            "n_actions": N_ACTIONS,
++            "params": self.params.to_dict(),
++            "bar_seconds": self.bar_seconds,
++            "validated": self.validated,
++            "saved_at": datetime.now().isoformat(timespec="seconds"),
++        })
++        arrays: Dict[str, np.ndarray] = {}
++        for index, (w, b) in enumerate(zip(self._policy.W, self._policy.b)):
++            arrays[f"W{index}"] = w
++            arrays[f"b{index}"] = b
++        arrays["meta"] = np.frombuffer(json.dumps(meta, default=str).encode("utf-8"), dtype=np.uint8)
++        temp = target.with_name(target.name + ".tmp")
++        with open(temp, "wb") as handle:
++            np.savez(handle, **arrays)
++        os.replace(temp, target)
+         return True
+ 
+     def load_model(self, path: Optional[str] = None) -> bool:
++        """True only for a compatible model that passed validation (unless disabled)."""
+         target = Path(path or self.model_path)
+         if not target.exists():
+             return False
+         try:
+-            with open(target, "rb") as f:
+-                payload = pickle.load(f)
+-            self.is_trained = bool(payload.get("is_trained", False)) and payload.get("type") != "fallback_ppo_agent"
+-            self.training_history = payload.get("training_history", [])
+-            self.last_action = int(payload.get("last_action", 0))
+-            self.config = dict(payload.get("config", self.config))
+-            return self.is_trained
+-        except Exception:
++            with np.load(target, allow_pickle=False) as data:
++                meta = json.loads(bytes(data["meta"]).decode("utf-8"))
++                if meta.get("format") != MODEL_FORMAT:
++                    raise ValueError(f"unsupported model format {meta.get('format')!r}")
++                if int(meta.get("obs_dim", -1)) != OBS_DIM or int(meta.get("n_actions", -1)) != N_ACTIONS:
++                    raise ValueError("model was trained with a different observation/action space")
++                layers = sum(1 for key in data.files if key.startswith("W"))
++                policy = MLP.from_arrays([data[f"W{i}"] for i in range(layers)],
++                                         [data[f"b{i}"] for i in range(layers)])
++                if policy.sizes[0] != OBS_DIM or policy.sizes[-1] != N_ACTIONS:
++                    raise ValueError("network shape does not match the observation/action space")
++            params = ManagementParams.from_dict(meta["params"])
++            bar_seconds = float(meta.get("bar_seconds", 60.0))
++        except Exception as exc:
++            logger.warning("PPO model %s could not be loaded: %s", target, exc)
++            return False
++
++        validated = bool(meta.get("validated", False))
++        if self.require_validation and not validated:
++            logger.warning(
++                "PPO model %s was not validated on held-out data (%s); refusing to use it. "
++                "Retrain with more data, or set ppo_require_validation=false to override.",
++                target, (meta.get("validation") or {}).get("reason", "no validation record"),
++            )
+             return False
+ 
++        self._install(policy, params, bar_seconds, meta, validated)
++        self._warn_on_config_mismatch()
++        if self.shadow:
++            logger.warning("PPO runs in SHADOW mode: decisions are logged but not executed "
++                           "(set ppo_shadow_mode=false to let it manage positions)")
++        return True
++
++    def _warn_on_config_mismatch(self) -> None:
++        horizon = self.params.max_steps * self.bar_seconds
++        configured = float(self.config.get("ppo_max_position_age", horizon) or horizon)
++        if abs(configured - horizon) > 0.01 * horizon:
++            logger.warning(
++                "ppo_max_position_age=%.0fs differs from the trained horizon %.0fs; "
++                "the trained horizon is used", configured, horizon)
++        interval = float(self.config.get("ppo_action_interval", self.bar_seconds) or self.bar_seconds)
++        if abs(interval - self.bar_seconds) > 0.25 * self.bar_seconds:
++            logger.warning(
++                "ppo_action_interval=%.0fs differs from the training bar length %.0fs; "
++                "momentum features will be off-distribution", interval, self.bar_seconds)
++
++    # ----------------------------------------------------------------------- legacy
++    def train(self, trades: Optional[Iterable[Dict[str, Any]]] = None) -> bool:
++        count = len(list(trades)) if trades is not None else 0
++        self.training_history.append({
++            "status": "unsupported",
++            "trades_seen": count,
++            "error": "PPO is trained on market bars (PPOTrainer.train_from_bars); the trade "
++                     "table cannot reconstruct entries.",
++        })
++        return False
++
+     def evaluate(self, state: Any) -> Tuple[int, float]:
+         result = self.predict(state)
+         return result.action_taken, result.confidence
+ 
++    # ---------------------------------------------------------------------- predict
++    def _track_trade(self, d: int, entry: float, time_in_trade: float) -> None:
++        key = (d, round(entry, 10))
++        if key != self._trade_key or time_in_trade + 1e-6 < self._last_time_in_trade:
++            self._trade_key = key
++            self._hist.clear()
++            self._hist.append(entry)
++        self._last_time_in_trade = time_in_trade
++
++    @staticmethod
++    def _infer_direction(state: Any) -> int:
++        d = direction_sign(getattr(state, "direction", ""))
++        if d:
++            return d
++        entry = float(getattr(state, "entry_price", 0.0) or 0.0)
++        sl = float(getattr(state, "stop_loss", 0.0) or 0.0)
++        tp = float(getattr(state, "take_profit", 0.0) or 0.0)
++        if sl and sl != entry:
++            return 1 if sl < entry else -1
++        if tp and tp != entry:
++            return 1 if tp > entry else -1
++        return 0
++
++    def predict(self, state: Any) -> PPOActionResult:
++        self.last_action = 0
++        if not self.is_trained or self._policy is None or state is None:
++            return PPOActionResult(reason="trained PPO policy unavailable; holding position")
++
++        d = self._infer_direction(state)
++        entry = float(state.entry_price or 0.0)
++        price = float(state.current_price or 0.0)
++        sl = float(state.stop_loss or 0.0)
++        tp = float(state.take_profit or 0.0)
++        atr = float(state.current_volatility or 0.0)
++        age = float(state.time_in_trade or 0.0)
++        values = (entry, price, sl, tp, atr, age)
++        if d == 0:
++            return PPOActionResult(reason="position direction unknown; holding position")
++        if not all(math.isfinite(v) for v in values) or min(entry, price, sl, atr) <= 0:
++            return PPOActionResult(reason="invalid trade state; holding position")
++
++        self._track_trade(d, entry, age)
++        self._hist.append(price)
++
++        horizon = self.params.max_steps * self.bar_seconds
++        new_sl: Optional[float] = None
++        if age >= horizon:
++            action, confidence = CLOSE, 1.0
++            reason = f"max position age reached ({age:.0f}s >= {horizon:.0f}s)"
++        else:
++            obs = build_features(d, entry, price, sl, tp, atr, age / self.bar_seconds,
++                                 self._hist, self.params)
++            mask = action_mask(d, entry, price, sl, atr, self.params)
++            logits = self._policy.forward(obs[None, :])
++            probs, _ = masked_softmax(logits, mask[None, :])
++            action = int(np.argmax(probs[0]))
++            confidence = float(probs[0, action])
++            if action in (BREAKEVEN, TRAIL):
++                _, new_sl = plan_action(action, d, entry, price, sl, atr, self.params)
++            reason = f"PPO {ACTION_NAMES[action]} (p={confidence:.2f})"
++
++        if self.shadow:
++            if action != HOLD:
++                logger.info("PPO shadow decision: would %s%s | %s", ACTION_NAMES[action],
++                            f" -> SL {new_sl:.5f}" if new_sl is not None else "", reason)
++            return PPOActionResult(action_taken=HOLD, confidence=confidence,
++                                   reason=f"shadow mode: would {ACTION_NAMES[action]}", shadow=True)
++
++        self.last_action = action
++        return PPOActionResult(action_taken=action, confidence=confidence, reason=reason, new_sl=new_sl)
++
+ 
+ class PPOTrainer:
+-    """Compatibility trainer expected by the GUI."""
++    """Trains a policy on historical bars and validates it on a later, untouched segment."""
+ 
+     def __init__(self, config: Optional[Dict[str, Any]] = None):
+-        self.config = config or {}
++        self.config = dict(config or {})
+         self.agent = PPOAgent(self.config, self.config.get("ppo_model_path", "models/ppo_agent.pth"))
++        self.last_report: Optional[TrainingReport] = None
+ 
+     def train_from_historical_trades(self, trades_df: Any) -> bool:
+-        if trades_df is None or getattr(trades_df, "empty", False):
+-            return False
+-        records = trades_df.to_dict("records") if hasattr(trades_df, "to_dict") else trades_df
+-        return self.agent.train(records)
++        logger.error("PPO cannot be trained from the trade table (entries cannot be "
++                     "reconstructed). Use PPOTrainer.train_from_bars with market bars.")
++        return False
+ 
++    def train_from_bars(self, open_, high, low, close, *, bar_seconds: float = 60.0,
++                        symbol: str = "", spread_cost: float = 0.0,
++                        total_timesteps: Optional[int] = None, seed: Optional[int] = None,
++                        train_fraction: float = 0.7,
++                        hyper: Optional[PPOHyper] = None,
++                        progress_cb: Optional[Callable[[float, str], None]] = None) -> TrainingReport:
++        cfg = self.config
++        seed = int(cfg.get("ppo_seed", 7) if seed is None else seed)
++        total_timesteps = int(total_timesteps or cfg.get("ppo_train_timesteps", 200_000))
++        params = ManagementParams.from_config(cfg, bar_seconds, spread_cost)
++        bars = prepare_bars(open_, high, low, close, params.atr_period)
+ 
+-PPOTradeState = PPOTradeState
++        split = int(bars.n * train_fraction)
++        eval_lo = split + params.max_steps + 2   # gap so no trade spans the split
++        try:
++            env = TradeManagementEnv(bars, params, lo=0, hi=split, seed=seed)
++        except ValueError as exc:
++            raise ValueError(
++                f"not enough bars to train: have {bars.n}, need at least "
++                f"{int((params.atr_period + params.max_steps + 10) / train_fraction)}"
++            ) from exc
++
++        started = time.time()
++        rng = np.random.default_rng(seed)
++        policy, history = train_ppo(env, hyper or PPOHyper(), total_timesteps, rng, progress_cb)
++        train_seconds = time.time() - started
++
++        def policy_fn(obs: np.ndarray, mask: np.ndarray) -> int:
++            probs, _ = masked_softmax(policy.forward(obs[None, :]), mask[None, :])
++            return int(np.argmax(probs[0]))
+ 
+-__all__ = ["PPOActionResult", "PPOAgent", "PPOTrainer", "PPOTradeState"]
++        try:
++            evaluation = evaluate_policy(bars, params, policy_fn, lo=eval_lo, hi=bars.n, seed=seed + 1)
++            passed, reason = validation_gate(
++                evaluation,
++                min_episodes=int(cfg.get("ppo_min_eval_episodes", 100)),
++                min_improvement=float(cfg.get("ppo_min_improvement_r", 0.0)),
++            )
++        except ValueError as exc:
++            evaluation = {"n_episodes": 0}
++            passed, reason = False, f"held-out segment too small to validate: {exc}"
++
++        final_r = next((h["mean_episode_r"] for h in reversed(history)
++                        if math.isfinite(h["mean_episode_r"])), float("nan"))
++        report = TrainingReport(
++            passed=passed, reason=reason, n_bars=bars.n, n_train_bars=split,
++            total_timesteps=int(history[-1]["timesteps"]) if history else 0,
++            train_seconds=train_seconds, final_train_mean_r=final_r,
++            evaluation=evaluation, seed=seed, symbol=symbol, bar_seconds=float(bar_seconds),
++        )
++        meta = {
++            "symbol": symbol,
++            "trained_at": datetime.now().isoformat(timespec="seconds"),
++            "validation": {"passed": passed, "reason": reason, **evaluation},
++            "train": {"seed": seed, "timesteps": report.total_timesteps, "n_bars": bars.n,
++                      "train_fraction": train_fraction},
++        }
++        self.agent._install(policy, params, float(bar_seconds), meta, passed)
++        self.agent.training_history.extend(history)
++        self.last_report = report
++        return report
+diff --git a/ppo_env.py b/ppo_env.py
+new file mode 100644
+index 0000000..9b74c18
+--- /dev/null
++++ b/ppo_env.py
+@@ -0,0 +1,456 @@
++"""Trade-management environment and the logic shared by training and live trading.
++
++Everything that decides *what an action means* or *what the agent sees* lives here,
++so the simulator used for training and the live ``PPOAgent`` cannot drift apart:
++
++* ``plan_action`` / ``action_mask``  - validity and resulting SL of each action
++* ``build_features``                 - observation vector (ATR-normalised, symbol agnostic)
++* ``TradeManagementEnv``             - bar-by-bar simulator of one open position
++* ``evaluate_policy``                - paired comparison against "just hold" on held-out bars
++
++Actions (same numbering the engine already uses in ``_execute_ppo_action``):
++    0 HOLD, 1 CLOSE, 2 MOVE SL TO BREAKEVEN, 3 TRAIL SL
++"""
++
++from __future__ import annotations
++
++import math
++from dataclasses import asdict, dataclass
++from typing import Callable, Dict, Optional, Sequence, Tuple
++
++import numpy as np
++
++HOLD, CLOSE, BREAKEVEN, TRAIL = 0, 1, 2, 3
++N_ACTIONS = 4
++ACTION_NAMES = {
++    HOLD: "HOLD",
++    CLOSE: "CLOSE",
++    BREAKEVEN: "MOVE_SL_TO_BREAKEVEN",
++    TRAIL: "TRAIL_SL",
++}
++OBS_DIM = 9
++RETURN_LAGS = (1, 3, 10)
++
++
++def _clip(value: float, low: float, high: float) -> float:
++    return low if value < low else high if value > high else value
++
++
++@dataclass(frozen=True)
++class ManagementParams:
++    """Rules of the simulated trade. Saved inside the model so live use matches training."""
++
++    rr_ratio: float = 3.0            # TP distance = rr_ratio * SL distance
++    sl_atr_min: float = 1.0          # initial SL distance is drawn per episode in [min, max] ATR
++    sl_atr_max: float = 2.5
++    be_buffer_atr: float = 0.10      # breakeven SL = entry +/- buffer
++    be_min_profit_atr: float = 0.50  # breakeven only allowed once this far in profit
++    trail_atr: float = 1.0           # trailing SL sits this many ATR behind price
++    trail_min_step_atr: float = 0.05 # a trail must tighten the SL by at least this much
++    max_steps: int = 60              # position age limit, in decision steps (bars)
++    spread_cost: float = 0.0         # price units charged once per trade
++    atr_period: int = 14
++
++    def __post_init__(self):
++        if self.rr_ratio <= 0:
++            raise ValueError("rr_ratio must be positive")
++        if not 0 < self.sl_atr_min <= self.sl_atr_max:
++            raise ValueError("require 0 < sl_atr_min <= sl_atr_max")
++        if self.be_buffer_atr < 0 or self.be_min_profit_atr <= self.be_buffer_atr:
++            raise ValueError("be_min_profit_atr must exceed be_buffer_atr")
++        if self.trail_atr <= 0 or self.trail_min_step_atr < 0:
++            raise ValueError("invalid trailing parameters")
++        if int(self.max_steps) < 2:
++            raise ValueError("max_steps must be at least 2")
++        if self.atr_period < 2:
++            raise ValueError("atr_period must be at least 2")
++        if self.spread_cost < 0:
++            raise ValueError("spread_cost cannot be negative")
++
++    def to_dict(self) -> Dict[str, float]:
++        return asdict(self)
++
++    @classmethod
++    def from_dict(cls, data: Dict) -> "ManagementParams":
++        known = set(cls.__dataclass_fields__)
++        return cls(**{key: value for key, value in dict(data).items() if key in known})
++
++    @classmethod
++    def from_config(cls, config: Dict, bar_seconds: float = 60.0,
++                    spread_cost: float = 0.0) -> "ManagementParams":
++        max_age = float(config.get("ppo_max_position_age", 3600) or 3600)
++        sl_mult = float(config.get("ppo_train_sl_atr", 1.75) or 1.75)
++        return cls(
++            rr_ratio=float(config.get("risk_management_rr_ratio", 3.0) or 3.0),
++            sl_atr_min=max(0.25, sl_mult * 0.6),
++            sl_atr_max=max(0.5, sl_mult * 1.4),
++            trail_atr=float(config.get("ppo_trail_atr", 1.0) or 1.0),
++            max_steps=max(2, int(round(max_age / float(bar_seconds)))),
++            spread_cost=float(spread_cost),
++        )
++
++
++def direction_sign(direction: str) -> int:
++    text = str(direction or "").strip().upper()
++    if text in ("BUY", "LONG", "1", "+1"):
++        return 1
++    if text in ("SELL", "SHORT", "-1"):
++        return -1
++    return 0
++
++
++# --------------------------------------------------------------------------- actions
++
++
++def plan_action(action: int, d: int, entry: float, price: float, sl: float, atr: float,
++                params: ManagementParams) -> Tuple[bool, Optional[float]]:
++    """Return ``(valid, new_sl)``. ``new_sl`` is only set for BREAKEVEN / TRAIL.
++
++    An SL is only ever moved in the protective direction, never loosened.
++    """
++    if action in (HOLD, CLOSE):
++        return True, None
++    if atr <= 0 or d == 0:
++        return False, None
++    profit_atr = d * (price - entry) / atr
++    if action == BREAKEVEN:
++        if profit_atr < params.be_min_profit_atr:
++            return False, None
++        target = entry + d * params.be_buffer_atr * atr
++        if d * (target - sl) <= 1e-12:
++            return False, None
++        return True, target
++    if action == TRAIL:
++        if profit_atr <= 0:
++            return False, None
++        target = price - d * params.trail_atr * atr
++        if d * (target - sl) < params.trail_min_step_atr * atr:
++            return False, None
++        return True, target
++    return False, None
++
++
++def action_mask(d: int, entry: float, price: float, sl: float, atr: float,
++                params: ManagementParams) -> np.ndarray:
++    mask = np.zeros(N_ACTIONS, dtype=bool)
++    for action in range(N_ACTIONS):
++        mask[action] = plan_action(action, d, entry, price, sl, atr, params)[0]
++    return mask
++
++
++# ------------------------------------------------------------------------- features
++
++
++def build_features(d: int, entry: float, price: float, sl: float, tp: float, atr: float,
++                   steps: float, hist: Sequence[float], params: ManagementParams) -> np.ndarray:
++    """Observation vector. ``hist`` holds prices since entry, *including* the current one."""
++    a = atr if atr > 0 else 1e-12
++    n = len(hist)
++    rel = (atr / price * 1000.0) if price > 0 else 0.0
++    values = [
++        _clip(d * (price - entry) / a, -5.0, 5.0) / 5.0,   # unrealised P&L in ATR
++        _clip(d * (price - sl) / a, 0.0, 6.0) / 3.0,       # room to the stop
++        _clip(d * (tp - price) / a, -2.0, 10.0) / 5.0,     # distance to target
++        _clip(d * (sl - entry) / a, -4.0, 4.0) / 2.0,      # profit already locked by the SL
++        _clip(steps / params.max_steps, 0.0, 1.5),          # age relative to the horizon
++        _clip(rel, 0.0, 10.0) / 5.0,                        # volatility level
++    ]
++    for lag in RETURN_LAGS:
++        past = hist[max(0, n - 1 - lag)] if n else price
++        values.append(_clip(d * (price - past) / a, -3.0, 3.0) / 3.0)
++    vector = np.asarray(values, dtype=np.float64)
++    return np.nan_to_num(vector, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
++
++
++# ----------------------------------------------------------------------------- bars
++
++
++@dataclass
++class BarData:
++    open: np.ndarray
++    high: np.ndarray
++    low: np.ndarray
++    close: np.ndarray
++    atr: np.ndarray
++
++    @property
++    def n(self) -> int:
++        return int(self.close.shape[0])
++
++
++def prepare_bars(open_, high, low, close, atr_period: int = 14) -> BarData:
++    arrays = [np.ascontiguousarray(np.asarray(x, dtype=np.float64)) for x in (open_, high, low, close)]
++    o, h, l, c = arrays
++    n = c.shape[0]
++    if not (o.shape[0] == h.shape[0] == l.shape[0] == n):
++        raise ValueError("open/high/low/close must have the same length")
++    if n <= atr_period + 2:
++        raise ValueError(f"not enough bars ({n}) for ATR period {atr_period}")
++    if not all(np.isfinite(x).all() for x in arrays):
++        raise ValueError("bars contain NaN or infinite values")
++    prev_close = np.concatenate(([c[0]], c[:-1]))
++    true_range = np.maximum.reduce([h - l, np.abs(h - prev_close), np.abs(l - prev_close)])
++    cumulative = np.cumsum(true_range)
++    atr = np.full(n, np.nan)
++    atr[atr_period - 1] = cumulative[atr_period - 1] / atr_period
++    atr[atr_period:] = (cumulative[atr_period:] - cumulative[:-atr_period]) / atr_period
++    return BarData(o, h, l, c, atr)
++
++
++# --------------------------------------------------------------------- environment
++
++
++class TradeManagementEnv:
++    """One open position, one decision per bar close, SL/TP checked on the next bar.
++
++    Conservative fills: if SL and TP are both touched inside one bar the SL wins; a gap
++    through the SL fills at the (worse) open. Reward is paid only when the trade ends and
++    equals realised P&L in units of the initial risk (R multiples), costs included.
++    """
++
++    def __init__(self, bars: BarData, params: ManagementParams, lo: int = 0,
++                 hi: Optional[int] = None, seed: int = 0):
++        self.bars = bars
++        self.params = params
++        self.lo = max(int(lo), params.atr_period)
++        self.hi = bars.n if hi is None else min(int(hi), bars.n)
++        self.last_entry = self.hi - params.max_steps - 2
++        if self.last_entry <= self.lo:
++            raise ValueError(
++                f"not enough bars: need more than {params.atr_period + params.max_steps + 2} "
++                f"in the range, got {self.hi - int(lo)}"
++            )
++        self._rng = np.random.default_rng(seed)
++        self.mask = np.ones(N_ACTIONS, dtype=bool)
++        self._last_obs = np.zeros(OBS_DIM, dtype=np.float32)
++        self._done = True
++
++    # -- episode setup -------------------------------------------------------------
++    def valid_entry(self, index: int) -> bool:
++        atr = self.bars.atr[index]
++        return self.lo <= index <= self.last_entry and bool(np.isfinite(atr)) and atr > 0
++
++    def reset(self, entry_idx: Optional[int] = None, direction: Optional[int] = None,
++              sl_atr: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
++        if entry_idx is None:
++            for _ in range(1000):
++                candidate = int(self._rng.integers(self.lo, self.last_entry + 1))
++                if self.valid_entry(candidate):
++                    entry_idx = candidate
++                    break
++            else:
++                raise ValueError("could not find an entry bar with positive ATR")
++        elif not self.valid_entry(int(entry_idx)):
++            raise ValueError(f"invalid entry index {entry_idx}")
++        if direction is None:
++            direction = 1 if self._rng.random() < 0.5 else -1
++        if sl_atr is None:
++            sl_atr = float(self._rng.uniform(self.params.sl_atr_min, self.params.sl_atr_max))
++
++        i = int(entry_idx)
++        atr = float(self.bars.atr[i])
++        self._dir = int(direction)
++        self._entry = float(self.bars.close[i])
++        self._risk = float(sl_atr) * atr
++        self._sl = self._entry - self._dir * self._risk
++        self._tp = self._entry + self._dir * self._risk * self.params.rr_ratio
++        self._j = i
++        self._steps = 0
++        self._hist = [self._entry]
++        self._done = False
++        return self._observe()
++
++    def _observe(self) -> Tuple[np.ndarray, np.ndarray]:
++        j = self._j
++        price = float(self.bars.close[j])
++        atr = float(self.bars.atr[j])
++        obs = build_features(self._dir, self._entry, price, self._sl, self._tp, atr,
++                             self._steps, self._hist, self.params)
++        self.mask = action_mask(self._dir, self._entry, price, self._sl, atr, self.params)
++        if self._steps == 0:
++            # Closing on the entry bar would just cancel the trade. The live engine never
++            # decides at step 0, and allowing it teaches "avoid exposure", not management.
++            self.mask[CLOSE] = False
++        self._last_obs = obs
++        return obs, self.mask
++
++    def _finish(self, exit_price: float, reason: str):
++        gross = self._dir * (exit_price - self._entry) - self.params.spread_cost
++        reward = gross / self._risk
++        self._done = True
++        info = {"r": reward, "reason": reason, "steps": self._steps, "exit": exit_price}
++        return self._last_obs, reward, True, info
++
++    # -- dynamics ------------------------------------------------------------------
++    def step(self, action: int):
++        if self._done:
++            raise RuntimeError("step() called on a finished episode; call reset()")
++        p = self.params
++        d = self._dir
++        j = self._j
++        price = float(self.bars.close[j])
++
++        if action == CLOSE:
++            return self._finish(price, "agent_close")
++        if action in (BREAKEVEN, TRAIL):
++            ok, new_sl = plan_action(action, d, self._entry, price, self._sl,
++                                     float(self.bars.atr[j]), p)
++            if ok:
++                self._sl = float(new_sl)
++
++        j += 1
++        self._j = j
++        self._steps += 1
++        bar_open = float(self.bars.open[j])
++        bar_high = float(self.bars.high[j])
++        bar_low = float(self.bars.low[j])
++        bar_close = float(self.bars.close[j])
++
++        if d == 1:
++            if bar_low <= self._sl:
++                return self._finish(min(self._sl, bar_open), "stop_loss")
++            if bar_high >= self._tp:
++                return self._finish(self._tp, "take_profit")
++        else:
++            if bar_high >= self._sl:
++                return self._finish(max(self._sl, bar_open), "stop_loss")
++            if bar_low <= self._tp:
++                return self._finish(self._tp, "take_profit")
++
++        self._hist.append(bar_close)
++        if self._steps >= p.max_steps:
++            self._observe()
++            return self._finish(bar_close, "timeout")
++        obs, mask = self._observe()
++        return obs, 0.0, False, {}
++
++
++# --------------------------------------------------------------------- evaluation
++
++PolicyFn = Callable[[np.ndarray, np.ndarray], int]
++
++
++def hold_policy(obs: np.ndarray, mask: np.ndarray) -> int:
++    return HOLD
++
++
++def paired_bootstrap_ci(diffs: np.ndarray, n_boot: int = 2000, seed: int = 0,
++                        alpha: float = 0.05) -> Tuple[float, float]:
++    diffs = np.asarray(diffs, dtype=np.float64)
++    if diffs.size == 0:
++        return float("nan"), float("nan")
++    rng = np.random.default_rng(seed)
++    samples = rng.choice(diffs, size=(n_boot, diffs.size), replace=True).mean(axis=1)
++    return float(np.quantile(samples, alpha / 2)), float(np.quantile(samples, 1 - alpha / 2))
++
++
++def run_episode(env: TradeManagementEnv, policy_fn: PolicyFn, entry_idx: int,
++                direction: int, sl_atr: float):
++    obs, mask = env.reset(entry_idx, direction, sl_atr)
++    counts = np.zeros(N_ACTIONS, dtype=np.int64)
++    while True:
++        action = int(policy_fn(obs, mask))
++        counts[action] += 1
++        obs, reward, done, info = env.step(action)
++        if done:
++            return info["r"], info["reason"], counts
++        mask = env.mask
++
++
++def run_fixed_exit(env: TradeManagementEnv, entry_idx: int, direction: int, sl_atr: float,
++                   k: Optional[int]) -> float:
++    """Information-free baseline: leave SL/TP alone and close after ``k`` bars (None = never)."""
++    env.reset(entry_idx, direction, sl_atr)
++    steps = 0
++    while True:
++        action = CLOSE if (k is not None and steps >= k) else HOLD
++        _, _, done, info = env.step(action)
++        if done:
++            return info["r"]
++        steps += 1
++
++
++# Close-after-k-bars baselines. A learned policy has to beat the best of these, otherwise
++# "reduce exposure" would be mistaken for skill whenever the strategy itself loses money.
++FIXED_EXIT_STEPS = (1, 2, 3, 5, 8, 13, 21, 34, 55)
++
++
++def evaluate_policy(bars: BarData, params: ManagementParams, policy_fn: PolicyFn,
++                    lo: int, hi: int, max_episodes: int = 400, seed: int = 123,
++                    n_boot: int = 2000) -> Dict:
++    """Compare ``policy_fn`` with HOLD and with every close-after-k baseline.
++
++    All runs use the same non-overlapping entries (spaced a full trade-length apart so
++    episodes share no bars, which keeps the paired bootstrap interval honest). The headline
++    difference is against the *best* baseline on this very segment, which is deliberately
++    tough on the policy.
++    """
++    env = TradeManagementEnv(bars, params, lo=lo, hi=hi, seed=seed)
++    stride = params.max_steps + 2
++    indices = [i for i in range(env.lo, env.last_entry + 1, stride) if env.valid_entry(i)]
++    if len(indices) > max_episodes:
++        picks = np.linspace(0, len(indices) - 1, max_episodes).astype(int)
++        indices = [indices[k] for k in picks]
++    rng = np.random.default_rng(seed)
++    directions = rng.choice([-1, 1], size=len(indices))
++    sl_atrs = rng.uniform(params.sl_atr_min, params.sl_atr_max, size=len(indices))
++
++    baseline_ks = [None] + [k for k in FIXED_EXIT_STEPS if k < params.max_steps]
++    baseline_r: Dict[Optional[int], list] = {k: [] for k in baseline_ks}
++    policy_r = []
++    counts = np.zeros(N_ACTIONS, dtype=np.int64)
++    reasons: Dict[str, int] = {}
++    for idx, direction, sl_atr in zip(indices, directions, sl_atrs):
++        d, s = int(direction), float(sl_atr)
++        for k in baseline_ks:
++            baseline_r[k].append(run_fixed_exit(env, idx, d, s, k))
++        r_pol, reason, used = run_episode(env, policy_fn, idx, d, s)
++        policy_r.append(r_pol)
++        counts += used
++        reasons[reason] = reasons.get(reason, 0) + 1
++
++    pol = np.asarray(policy_r)
++    names = {k: ("HOLD" if k is None else f"CLOSE_AFTER_{k}") for k in baseline_ks}
++    means = {names[k]: (float(np.mean(v)) if v else float("nan")) for k, v in baseline_r.items()}
++    if len(pol) == 0:
++        best_k = None
++    else:
++        best_k = max(baseline_ks, key=lambda k: float(np.mean(baseline_r[k])))
++    best = np.asarray(baseline_r[best_k]) if len(pol) else np.asarray([])
++    hold = np.asarray(baseline_r[None]) if len(pol) else np.asarray([])
++    diffs = pol - best
++    ci_low, ci_high = paired_bootstrap_ci(diffs, n_boot=n_boot, seed=seed)
++    return {
++        "n_episodes": int(len(indices)),
++        "mean_policy_r": float(pol.mean()) if pol.size else float("nan"),
++        "mean_hold_r": float(hold.mean()) if hold.size else float("nan"),
++        "best_baseline": names[best_k],
++        "best_baseline_r": float(best.mean()) if best.size else float("nan"),
++        "mean_diff_vs_hold_r": float((pol - hold).mean()) if pol.size else float("nan"),
++        "mean_diff_r": float(diffs.mean()) if diffs.size else float("nan"),
++        "ci_low": ci_low,
++        "ci_high": ci_high,
++        "baselines": means,
++        "action_counts": {ACTION_NAMES[i]: int(counts[i]) for i in range(N_ACTIONS)},
++        "exit_reasons": reasons,
++    }
++
++
++def validation_gate(report: Dict, min_episodes: int = 100, min_improvement: float = 0.0,
++                    require_ci: bool = True) -> Tuple[bool, str]:
++    """A policy is only trusted if it beats plain HOLD on held-out data with confidence."""
++    n = int(report.get("n_episodes", 0))
++    if n < min_episodes:
++        return False, f"insufficient held-out episodes: {n} < {min_episodes}"
++    best = report.get("best_baseline", "baseline")
++    diff = report.get("mean_diff_r", float("nan"))
++    if not math.isfinite(diff) or diff <= min_improvement:
++        return False, f"does not beat the best baseline ({best}) on held-out data (mean diff {diff:+.3f} R)"
++    if require_ci:
++        low = report.get("ci_low", float("nan"))
++        if not math.isfinite(low) or low <= 0:
++            return False, (
++                f"improvement over {best} ({diff:+.3f} R) is not statistically distinguishable "
++                f"from zero (95% CI lower bound {low:+.3f} R)"
++            )
++    return True, f"beats the best baseline ({best}) by {diff:+.3f} R on {n} held-out trades"
+diff --git a/ppo_nn.py b/ppo_nn.py
+new file mode 100644
+index 0000000..fec8835
+--- /dev/null
++++ b/ppo_nn.py
+@@ -0,0 +1,265 @@
++"""Minimal, dependency-free (numpy only) PPO: tanh MLPs, Adam, GAE, clipped objective.
++
++Written without autograd on purpose, so the project does not need PyTorch for this
++feature. Both gradient formulas are verified against finite differences in
++``tests/test_ppo_nn.py``.
++"""
++
++from __future__ import annotations
++
++import math
++import time
++from dataclasses import dataclass
++from typing import Callable, Dict, List, Optional, Sequence, Tuple
++
++import numpy as np
++
++from ppo_env import N_ACTIONS, OBS_DIM, TradeManagementEnv
++
++NEG_INF = -1e9
++
++
++class MLP:
++    """Fully connected network with tanh hidden layers and a linear output."""
++
++    def __init__(self, sizes: Sequence[int], rng: Optional[np.random.Generator] = None,
++                 out_std: float = 1.0):
++        self.sizes = [int(s) for s in sizes]
++        self.W: List[np.ndarray] = []
++        self.b: List[np.ndarray] = []
++        if rng is None:
++            return
++        for index, (n_in, n_out) in enumerate(zip(self.sizes[:-1], self.sizes[1:])):
++            last = index == len(self.sizes) - 2
++            std = out_std / math.sqrt(n_in) if last else 1.5 / math.sqrt(n_in)
++            self.W.append(rng.normal(0.0, std, size=(n_in, n_out)))
++            self.b.append(np.zeros(n_out))
++
++    @classmethod
++    def from_arrays(cls, weights: Sequence[np.ndarray], biases: Sequence[np.ndarray]) -> "MLP":
++        sizes = [weights[0].shape[0]] + [w.shape[1] for w in weights]
++        net = cls(sizes, rng=None)
++        net.W = [np.asarray(w, dtype=np.float64).copy() for w in weights]
++        net.b = [np.asarray(b, dtype=np.float64).copy() for b in biases]
++        for w, b in zip(net.W, net.b):
++            if w.ndim != 2 or b.shape != (w.shape[1],):
++                raise ValueError("inconsistent layer shapes")
++        return net
++
++    def params(self) -> List[np.ndarray]:
++        return self.W + self.b
++
++    def forward(self, x: np.ndarray, cache: bool = False):
++        h = np.asarray(x, dtype=np.float64)
++        acts = [h]
++        last = len(self.W) - 1
++        for index, (w, b) in enumerate(zip(self.W, self.b)):
++            z = h @ w + b
++            if index < last:
++                h = np.tanh(z)
++                acts.append(h)
++            else:
++                h = z
++        return (h, acts) if cache else h
++
++    def backward(self, grad_out: np.ndarray, acts: List[np.ndarray]) -> List[np.ndarray]:
++        """Gradients in ``params()`` order: all dW then all db."""
++        n = len(self.W)
++        gW: List[Optional[np.ndarray]] = [None] * n
++        gb: List[Optional[np.ndarray]] = [None] * n
++        g = grad_out
++        for layer in reversed(range(n)):
++            gW[layer] = acts[layer].T @ g
++            gb[layer] = g.sum(axis=0)
++            if layer > 0:
++                g = (g @ self.W[layer].T) * (1.0 - acts[layer] ** 2)
++        return gW + gb  # type: ignore[return-value]
++
++
++class Adam:
++    def __init__(self, params: List[np.ndarray], lr: float = 3e-4, beta1: float = 0.9,
++                 beta2: float = 0.999, eps: float = 1e-8):
++        self.params = params
++        self.lr, self.b1, self.b2, self.eps = lr, beta1, beta2, eps
++        self.m = [np.zeros_like(p) for p in params]
++        self.v = [np.zeros_like(p) for p in params]
++        self.t = 0
++
++    def step(self, grads: List[np.ndarray]) -> None:
++        self.t += 1
++        for p, g, m, v in zip(self.params, grads, self.m, self.v):
++            m *= self.b1
++            m += (1 - self.b1) * g
++            v *= self.b2
++            v += (1 - self.b2) * g * g
++            m_hat = m / (1 - self.b1 ** self.t)
++            v_hat = v / (1 - self.b2 ** self.t)
++            p -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
++
++
++def clip_global_norm(grads: List[np.ndarray], max_norm: float) -> float:
++    total = math.sqrt(sum(float((g * g).sum()) for g in grads))
++    if total > max_norm > 0:
++        scale = max_norm / (total + 1e-12)
++        for g in grads:
++            g *= scale
++    return total
++
++
++def masked_softmax(logits: np.ndarray, mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
++    """Probabilities and log-probabilities with invalid actions forced to probability 0."""
++    z = np.where(mask, logits, NEG_INF)
++    z = z - z.max(axis=1, keepdims=True)
++    e = np.exp(z)
++    p = e / e.sum(axis=1, keepdims=True)
++    logp = np.log(np.maximum(p, 1e-12))
++    return p, logp
++
++
++def policy_loss_and_grad(policy: MLP, obs: np.ndarray, masks: np.ndarray, actions: np.ndarray,
++                         logp_old: np.ndarray, adv: np.ndarray, clip_eps: float,
++                         ent_coef: float):
++    """Clipped PPO objective plus entropy bonus; returns ``(loss, grads, stats)``."""
++    logits, acts = policy.forward(obs, cache=True)
++    p, logp_all = masked_softmax(logits, masks)
++    batch = obs.shape[0]
++    rows = np.arange(batch)
++    logp = logp_all[rows, actions]
++    ratio = np.exp(logp - logp_old)
++    clipped = np.clip(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
++    surrogate = np.minimum(ratio * adv, clipped * adv)
++    entropy = -(p * logp_all).sum(axis=1)
++    loss = float(-surrogate.mean() - ent_coef * entropy.mean())
++
++    active = ~(((adv >= 0) & (ratio > 1.0 + clip_eps)) | ((adv < 0) & (ratio < 1.0 - clip_eps)))
++    g_logp = np.where(active, -adv * ratio, 0.0) / batch
++    onehot = np.zeros_like(p)
++    onehot[rows, actions] = 1.0
++    g_logits = g_logp[:, None] * (onehot - p)
++    g_logits += ent_coef * p * (logp_all + entropy[:, None]) / batch
++    grads = policy.backward(g_logits, acts)
++    stats = {
++        "entropy": float(entropy.mean()),
++        "clip_fraction": float((~active).mean()),
++        "approx_kl": float((logp_old - logp).mean()),
++    }
++    return loss, grads, stats
++
++
++def value_loss_and_grad(value: MLP, obs: np.ndarray, returns: np.ndarray):
++    out, acts = value.forward(obs, cache=True)
++    v = out[:, 0]
++    batch = obs.shape[0]
++    loss = float(0.5 * ((v - returns) ** 2).mean())
++    grads = value.backward(((v - returns) / batch)[:, None], acts)
++    return loss, grads
++
++
++def compute_gae(rewards: np.ndarray, values: np.ndarray, dones: np.ndarray, last_value: float,
++                gamma: float, lam: float) -> Tuple[np.ndarray, np.ndarray]:
++    n = len(rewards)
++    adv = np.zeros(n)
++    last = 0.0
++    for t in reversed(range(n)):
++        nonterminal = 1.0 - float(dones[t])
++        next_value = last_value if t == n - 1 else values[t + 1]
++        delta = rewards[t] + gamma * next_value * nonterminal - values[t]
++        last = delta + gamma * lam * nonterminal * last
++        adv[t] = last
++    return adv, adv + values
++
++
++@dataclass
++class PPOHyper:
++    n_steps: int = 2048
++    epochs: int = 4
++    minibatch: int = 256
++    lr: float = 3e-4
++    gamma: float = 0.995
++    lam: float = 0.95
++    clip_eps: float = 0.2
++    ent_coef: float = 0.01
++    max_grad_norm: float = 0.5
++    hidden: Tuple[int, ...] = (64, 64)
++
++
++def train_ppo(env: TradeManagementEnv, hyper: PPOHyper, total_timesteps: int,
++              rng: np.random.Generator,
++              progress_cb: Optional[Callable[[float, str], None]] = None):
++    """Train a masked-categorical actor-critic. Returns ``(policy_net, history)``."""
++    policy = MLP([OBS_DIM, *hyper.hidden, N_ACTIONS], rng, out_std=0.01)
++    value = MLP([OBS_DIM, *hyper.hidden, 1], rng, out_std=1.0)
++    opt_p = Adam(policy.params(), hyper.lr)
++    opt_v = Adam(value.params(), hyper.lr)
++    history: List[Dict[str, float]] = []
++
++    obs, mask = env.reset()
++    n_updates = max(1, int(math.ceil(total_timesteps / hyper.n_steps)))
++    started = time.time()
++
++    for update in range(n_updates):
++        T = hyper.n_steps
++        b_obs = np.zeros((T, OBS_DIM))
++        b_mask = np.zeros((T, N_ACTIONS), dtype=bool)
++        b_act = np.zeros(T, dtype=np.int64)
++        b_logp = np.zeros(T)
++        b_val = np.zeros(T)
++        b_rew = np.zeros(T)
++        b_done = np.zeros(T)
++        episode_r: List[float] = []
++
++        for t in range(T):
++            logits = policy.forward(obs[None, :])
++            p, logp_all = masked_softmax(logits, mask[None, :])
++            probs = p[0] / p[0].sum()
++            action = int(rng.choice(N_ACTIONS, p=probs))
++            b_obs[t] = obs
++            b_mask[t] = mask
++            b_act[t] = action
++            b_logp[t] = logp_all[0, action]
++            b_val[t] = value.forward(obs[None, :])[0, 0]
++            next_obs, reward, done, info = env.step(action)
++            b_rew[t] = reward
++            b_done[t] = 1.0 if done else 0.0
++            if done:
++                episode_r.append(info["r"])
++                obs, mask = env.reset()
++            else:
++                obs, mask = next_obs, env.mask
++
++        last_value = float(value.forward(obs[None, :])[0, 0])
++        adv, ret = compute_gae(b_rew, b_val, b_done, last_value, hyper.gamma, hyper.lam)
++        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
++
++        stats_acc: Dict[str, List[float]] = {"entropy": [], "clip_fraction": [], "value_loss": []}
++        for _ in range(hyper.epochs):
++            order = rng.permutation(T)
++            for start in range(0, T, hyper.minibatch):
++                idx = order[start:start + hyper.minibatch]
++                _, g_p, stats = policy_loss_and_grad(
++                    policy, b_obs[idx], b_mask[idx], b_act[idx], b_logp[idx], adv[idx],
++                    hyper.clip_eps, hyper.ent_coef)
++                clip_global_norm(g_p, hyper.max_grad_norm)
++                opt_p.step(g_p)
++                v_loss, g_v = value_loss_and_grad(value, b_obs[idx], ret[idx])
++                clip_global_norm(g_v, hyper.max_grad_norm)
++                opt_v.step(g_v)
++                stats_acc["entropy"].append(stats["entropy"])
++                stats_acc["clip_fraction"].append(stats["clip_fraction"])
++                stats_acc["value_loss"].append(v_loss)
++
++        history.append({
++            "update": update + 1,
++            "timesteps": (update + 1) * T,
++            "mean_episode_r": float(np.mean(episode_r)) if episode_r else float("nan"),
++            "episodes": len(episode_r),
++            "entropy": float(np.mean(stats_acc["entropy"])),
++            "clip_fraction": float(np.mean(stats_acc["clip_fraction"])),
++            "value_loss": float(np.mean(stats_acc["value_loss"])),
++        })
++        if progress_cb is not None:
++            progress_cb((update + 1) / n_updates,
++                        f"update {update + 1}/{n_updates}  mean R "
++                        f"{history[-1]['mean_episode_r']:+.3f}  entropy {history[-1]['entropy']:.2f}  "
++                        f"{time.time() - started:.0f}s")
++    return policy, history
+diff --git a/tests/test_ppo_agent.py b/tests/test_ppo_agent.py
+new file mode 100644
+index 0000000..31ad78f
+--- /dev/null
++++ b/tests/test_ppo_agent.py
+@@ -0,0 +1,313 @@
++import json
++import logging
++import pickle
++
++import numpy as np
++import pytest
++
++import ppo_agent as ppo_agent_module
++from ppo_agent import PPOActionResult, PPOAgent, PPOTradeState, PPOTrainer
++from ppo_env import (
++    BREAKEVEN,
++    CLOSE,
++    HOLD,
++    N_ACTIONS,
++    OBS_DIM,
++    TRAIL,
++    ManagementParams,
++    TradeManagementEnv,
++    prepare_bars,
++)
++from ppo_nn import MLP, PPOHyper
++
++BAR_SECONDS = 60.0
++PARAMS = ManagementParams(max_steps=10)  # 10 bars * 60 s = 600 s horizon
++
++
++def biased_policy(preferred: int, strength: float = 10.0) -> MLP:
++    """Linear net that always prefers one action (the mask still removes invalid ones)."""
++    weights = np.zeros((OBS_DIM, N_ACTIONS))
++    bias = np.zeros(N_ACTIONS)
++    bias[preferred] = strength
++    return MLP.from_arrays([weights], [bias])
++
++
++def make_agent(preferred=None, *, shadow=False, validated=True, config=None):
++    cfg = {"ppo_shadow_mode": shadow, **(config or {})}
++    agent = PPOAgent(cfg)
++    policy = biased_policy(HOLD if preferred is None else preferred)
++    agent._install(policy, PARAMS, BAR_SECONDS, {"symbol": "TEST"}, validated)
++    return agent
++
++
++def buy_state(price=102.0, sl=98.0, age=60.0, **overrides):
++    values = dict(entry_price=100.0, current_price=price, stop_loss=sl, take_profit=104.0,
++                  current_volatility=2.0, time_in_trade=age, direction="BUY")
++    values.update(overrides)
++    return PPOTradeState(**values)
++
++
++def random_walk(n=6000, seed=0):
++    rng = np.random.default_rng(seed)
++    close = 100.0 + np.cumsum(rng.normal(0, 1.0, n))
++    open_ = np.concatenate(([close[0]], close[:-1]))
++    high = np.maximum(open_, close) + np.abs(rng.normal(0, 0.3, n))
++    low = np.minimum(open_, close) - np.abs(rng.normal(0, 0.3, n))
++    return open_, high, low, close
++
++
++# ------------------------------------------------------------- engine contract
++
++
++def test_untrained_agent_holds_and_reports_why():
++    result = PPOAgent({}).predict(buy_state())
++    assert isinstance(result, PPOActionResult)
++    assert result.action_taken == HOLD and result.new_sl is None
++    assert "unavailable" in result.reason
++
++
++def test_state_accepts_every_field_the_engine_passes():
++    state = PPOTradeState(
++        floating_pnl=1.0, price_distance_from_entry=0.5, current_volatility=2.0,
++        time_in_trade=60.0, ml_confidence=0.7, market_regime=1, entry_price=100.0,
++        current_price=101.0, stop_loss=98.0, take_profit=104.0, direction="BUY",
++    )
++    assert len(state.as_vector()) == 20 + len(state.features)
++
++
++def test_engine_is_wired_to_pass_direction_and_a_stable_take_profit():
++    source = open("aventa_hft_core.py", encoding="utf-8").read()
++    assert "direction=self.position_type" in source
++    assert source.count("self.ppo_entry_tp = signal.take_profit") == 2  # dry run + live entry
++    assert "new_sl = round(float(new_sl), int(symbol_info.digits))" in source
++
++
++# ----------------------------------------------------------------- decisions
++
++
++def test_close_preference_closes_and_returns_a_confident_result():
++    result = make_agent(CLOSE).predict(buy_state())
++    assert result.action_taken == CLOSE
++    assert result.confidence > 0.99 and result.new_sl is None and not result.shadow
++
++
++def test_breakeven_returns_a_better_sl_when_valid_and_falls_back_when_not():
++    agent = make_agent(BREAKEVEN)
++    result = agent.predict(buy_state(price=102.0))          # 1 ATR in profit
++    assert result.action_taken == BREAKEVEN
++    assert result.new_sl == pytest.approx(100.2) and result.new_sl > 98.0
++
++    fallback = make_agent(BREAKEVEN).predict(buy_state(price=100.2))   # profit too small
++    assert fallback.action_taken != BREAKEVEN
++    assert fallback.new_sl is None
++
++
++def test_trail_never_loosens_and_sell_side_is_mirrored():
++    result = make_agent(TRAIL).predict(buy_state(price=103.0))
++    assert result.action_taken == TRAIL and result.new_sl == pytest.approx(101.0)
++
++    sell = PPOTradeState(entry_price=100.0, current_price=97.0, stop_loss=102.0, take_profit=96.0,
++                         current_volatility=2.0, time_in_trade=60.0, direction="SELL")
++    result = make_agent(TRAIL).predict(sell)
++    assert result.action_taken == TRAIL and result.new_sl == pytest.approx(99.0)
++    assert result.new_sl < 102.0
++
++
++def test_direction_is_inferred_when_the_engine_does_not_send_it():
++    state = buy_state(price=103.0, direction="")
++    assert make_agent(TRAIL).predict(state).new_sl == pytest.approx(101.0)
++    unknown = PPOTradeState(entry_price=100.0, current_price=101.0, stop_loss=100.0,
++                            take_profit=100.0, current_volatility=2.0, direction="")
++    result = make_agent(CLOSE).predict(unknown)
++    assert result.action_taken == HOLD and "direction unknown" in result.reason
++
++
++def test_invalid_states_hold_instead_of_crashing():
++    agent = make_agent(CLOSE)
++    for bad in (buy_state(current_volatility=0.0), buy_state(current_price=float("nan")),
++                buy_state(stop_loss=0.0), buy_state(entry_price=-1.0)):
++        result = agent.predict(bad)
++        assert result.action_taken == HOLD and "invalid" in result.reason
++
++
++def test_max_position_age_forces_a_close_even_when_the_policy_would_hold():
++    horizon = PARAMS.max_steps * BAR_SECONDS
++    agent = make_agent(HOLD)
++    assert agent.predict(buy_state(age=horizon - 1)).action_taken == HOLD
++    result = agent.predict(buy_state(age=horizon))
++    assert result.action_taken == CLOSE and "max position age" in result.reason
++
++
++# --------------------------------------------------------------- shadow mode
++
++
++def test_shadow_mode_logs_the_decision_but_never_acts(caplog):
++    agent = make_agent(CLOSE, shadow=True)
++    with caplog.at_level(logging.INFO, logger=ppo_agent_module.logger.name):
++        result = agent.predict(buy_state())
++    assert result.action_taken == HOLD and result.shadow and result.new_sl is None
++    assert "would CLOSE" in result.reason
++    assert agent.last_action == 0
++    assert any("shadow decision" in record.message for record in caplog.records)
++
++
++def test_shadow_mode_is_the_default():
++    assert PPOAgent({}).shadow is True
++    assert PPOAgent({"ppo_shadow_mode": False}).shadow is False
++
++
++# ------------------------------------------------------ train/serve consistency
++
++
++def test_live_observations_match_the_training_environment_step_by_step():
++    """The agent must build exactly the observation the simulator trained on."""
++    open_, high, low, close = random_walk(400, seed=3)
++    bars = prepare_bars(open_, high, low, close, PARAMS.atr_period)
++    env = TradeManagementEnv(bars, PARAMS, seed=1)
++    env.reset(entry_idx=100, direction=-1, sl_atr=1.5)
++
++    agent = make_agent(HOLD)
++    captured = []
++    original = agent._policy.forward
++    agent._policy.forward = lambda x, cache=False: (captured.append(np.array(x)), original(x, cache))[1]
++
++    for step in range(1, 6):
++        obs, _, done, _ = env.step(HOLD)
++        if done:
++            break
++        j = 100 + step
++        state = PPOTradeState(
++            entry_price=env._entry, current_price=float(bars.close[j]), stop_loss=env._sl,
++            take_profit=env._tp, current_volatility=float(bars.atr[j]),
++            time_in_trade=step * BAR_SECONDS, direction="SELL",
++        )
++        agent.predict(state)
++        assert captured[-1][0] == pytest.approx(obs), f"observation drift at step {step}"
++    assert len(captured) >= 3
++
++
++def test_history_resets_when_a_new_trade_starts():
++    agent = make_agent(HOLD)
++    agent.predict(buy_state(age=60.0))
++    agent.predict(buy_state(age=120.0))
++    assert len(agent._hist) == 3                      # entry + two observed prices
++    agent.predict(buy_state(age=60.0, entry_price=105.0, current_price=106.0, stop_loss=103.0,
++                            take_profit=109.0))
++    assert len(agent._hist) == 2                      # new entry: history restarted
++
++
++# ----------------------------------------------------------------- persistence
++
++
++@pytest.fixture(scope="module")
++def trained(tmp_path_factory):
++    trainer = PPOTrainer({"ppo_max_position_age": 600})
++    open_, high, low, close = random_walk()
++    trainer.train_from_bars(open_, high, low, close, bar_seconds=BAR_SECONDS, symbol="RW", seed=3,
++                            total_timesteps=512, hyper=PPOHyper(n_steps=256, epochs=1, minibatch=128))
++    return trainer
++
++
++def sample_states():
++    return [buy_state(price=p, age=a) for p in (99.0, 100.5, 102.0, 103.5) for a in (60.0, 180.0, 300.0)]
++
++
++def test_roundtrip_preserves_decisions_and_uses_no_pickle(trained, tmp_path):
++    agent = trained.agent
++    agent.validated = True
++    path = tmp_path / "ppo_agent.pth"
++    assert agent.save_model(str(path)) is True
++
++    with np.load(path, allow_pickle=False) as data:      # would raise on pickled objects
++        meta = json.loads(bytes(data["meta"]).decode("utf-8"))
++        assert meta["format"] == "aventa_ppo_np_v1" and meta["symbol"] == "RW"
++        assert meta["validated"] is True and "validation" in meta
++
++    loaded = PPOAgent({"ppo_shadow_mode": False})
++    assert loaded.load_model(str(path)) is True
++    assert loaded.is_trained and loaded.validated
++    assert loaded.params == agent.params and loaded.bar_seconds == BAR_SECONDS
++
++    agent.shadow = False
++    for state in sample_states():
++        agent._hist.clear(); loaded._hist.clear()
++        a, b = agent.predict(state), loaded.predict(state)
++        assert (a.action_taken, a.new_sl) == (b.action_taken, b.new_sl)
++
++
++def test_unvalidated_model_is_refused_unless_explicitly_allowed(trained, tmp_path, caplog):
++    agent = trained.agent
++    agent.validated = False
++    path = tmp_path / "unvalidated.pth"
++    agent.save_model(str(path))
++
++    strict = PPOAgent({})
++    with caplog.at_level(logging.WARNING, logger=ppo_agent_module.logger.name):
++        assert strict.load_model(str(path)) is False
++    assert not strict.is_trained
++    assert any("not validated" in record.message for record in caplog.records)
++
++    relaxed = PPOAgent({"ppo_require_validation": False})
++    assert relaxed.load_model(str(path)) is True and relaxed.validated is False
++
++
++def test_old_pickle_models_and_garbage_files_are_rejected_not_executed(tmp_path):
++    legacy = tmp_path / "legacy.pth"
++    legacy.write_bytes(pickle.dumps({"is_trained": True, "type": "fallback_ppo_agent"}))
++    garbage = tmp_path / "garbage.pth"
++    garbage.write_bytes(b"not a model at all")
++
++    agent = PPOAgent({"ppo_require_validation": False})
++    assert agent.load_model(str(legacy)) is False
++    assert agent.load_model(str(garbage)) is False
++    assert agent.load_model(str(tmp_path / "missing.pth")) is False
++    assert not agent.is_trained
++
++
++def test_model_with_a_different_observation_size_is_rejected(tmp_path):
++    agent = make_agent(HOLD)
++    path = tmp_path / "ok.pth"
++    agent.save_model(str(path))
++    with np.load(path, allow_pickle=False) as data:
++        arrays = {key: data[key] for key in data.files}
++    meta = json.loads(bytes(arrays["meta"]).decode())
++    meta["obs_dim"] = OBS_DIM + 1
++    arrays["meta"] = np.frombuffer(json.dumps(meta).encode(), dtype=np.uint8)
++    bad = tmp_path / "bad.pth"
++    with open(bad, "wb") as handle:
++        np.savez(handle, **arrays)
++
++    assert PPOAgent({}).load_model(str(bad)) is False
++
++
++def test_saving_an_untrained_agent_is_an_error(tmp_path):
++    with pytest.raises(RuntimeError):
++        PPOAgent({}).save_model(str(tmp_path / "x.pth"))
++
++
++def test_config_mismatch_with_the_trained_horizon_is_warned_about(tmp_path, caplog):
++    path = tmp_path / "m.pth"
++    make_agent(HOLD).save_model(str(path))
++    agent = PPOAgent({"ppo_max_position_age": 3600, "ppo_action_interval": 5})
++    with caplog.at_level(logging.WARNING, logger=ppo_agent_module.logger.name):
++        assert agent.load_model(str(path)) is True
++    messages = " ".join(record.message for record in caplog.records)
++    assert "ppo_max_position_age" in messages and "ppo_action_interval" in messages
++    assert "SHADOW" in messages
++
++
++# ---------------------------------------------------------------- legacy paths
++
++
++def test_trade_table_training_is_refused_with_an_explanation(caplog):
++    trainer = PPOTrainer({})
++    with caplog.at_level(logging.ERROR, logger=ppo_agent_module.logger.name):
++        assert trainer.train_from_historical_trades(object()) is False
++    assert "train_from_bars" in caplog.text
++    assert PPOAgent({}).train([{"a": 1}]) is False
++
++
++def test_too_few_bars_raise_a_clear_error():
++    open_, high, low, close = random_walk(100)
++    with pytest.raises(ValueError, match="not enough bars"):
++        PPOTrainer({}).train_from_bars(open_, high, low, close, total_timesteps=256)
+diff --git a/tests/test_ppo_env.py b/tests/test_ppo_env.py
+new file mode 100644
+index 0000000..a27e440
+--- /dev/null
++++ b/tests/test_ppo_env.py
+@@ -0,0 +1,308 @@
++import numpy as np
++import pytest
++
++from ppo_env import (
++    BREAKEVEN,
++    CLOSE,
++    FIXED_EXIT_STEPS,
++    HOLD,
++    N_ACTIONS,
++    OBS_DIM,
++    TRAIL,
++    ManagementParams,
++    TradeManagementEnv,
++    action_mask,
++    build_features,
++    evaluate_policy,
++    paired_bootstrap_ci,
++    plan_action,
++    prepare_bars,
++    validation_gate,
++)
++
++PARAMS = ManagementParams(
++    rr_ratio=2.0, sl_atr_min=1.0, sl_atr_max=1.0, be_buffer_atr=0.1, be_min_profit_atr=0.5,
++    trail_atr=1.0, trail_min_step_atr=0.05, max_steps=5, spread_cost=0.0, atr_period=2,
++)
++
++
++def flat_arrays(n=40, price=100.0, half_range=1.0):
++    close = np.full(n, price)
++    return {
++        "open": close.copy(),
++        "high": close + half_range,
++        "low": close - half_range,
++        "close": close.copy(),
++    }
++
++
++def make_env(arrays, params=PARAMS):
++    bars = prepare_bars(arrays["open"], arrays["high"], arrays["low"], arrays["close"], params.atr_period)
++    return TradeManagementEnv(bars, params, seed=0)
++
++
++# With flat bars ATR is exactly 2. Entry at bar 10, BUY, sl_atr=1 => entry 100, SL 98, TP 104, risk 2.
++def buy_episode(arrays, params=PARAMS):
++    env = make_env(arrays, params)
++    env.reset(entry_idx=10, direction=1, sl_atr=1.0)
++    return env
++
++
++def sell_episode(arrays, params=PARAMS):
++    env = make_env(arrays, params)
++    env.reset(entry_idx=10, direction=-1, sl_atr=1.0)
++    return env
++
++
++# ---------------------------------------------------------------- plan_action / mask
++
++
++def test_breakeven_needs_profit_and_only_improves_the_stop():
++    kw = dict(atr=2.0, params=PARAMS)
++    assert plan_action(BREAKEVEN, 1, 100.0, 100.5, 98.0, **kw) == (False, None)  # 0.25 ATR profit
++    ok, new_sl = plan_action(BREAKEVEN, 1, 100.0, 102.0, 98.0, **kw)
++    assert ok and new_sl == pytest.approx(100.2)
++    assert plan_action(BREAKEVEN, 1, 100.0, 102.0, 100.5, **kw) == (False, None)  # SL already better
++
++    ok, new_sl = plan_action(BREAKEVEN, -1, 100.0, 98.0, 102.0, **kw)
++    assert ok and new_sl == pytest.approx(99.8)
++
++
++def test_trail_requires_profit_and_a_real_tightening():
++    kw = dict(atr=2.0, params=PARAMS)
++    assert plan_action(TRAIL, 1, 100.0, 99.0, 98.0, **kw) == (False, None)  # in loss
++    ok, new_sl = plan_action(TRAIL, 1, 100.0, 103.0, 98.0, **kw)
++    assert ok and new_sl == pytest.approx(101.0)
++    assert plan_action(TRAIL, 1, 100.0, 103.0, 100.95, **kw) == (False, None)  # step < 0.05 ATR
++    ok, new_sl = plan_action(TRAIL, -1, 100.0, 97.0, 102.0, **kw)
++    assert ok and new_sl == pytest.approx(99.0)
++
++
++def test_hold_and_close_always_valid_and_bad_atr_blocks_sl_moves():
++    assert plan_action(HOLD, 1, 100, 100, 98, 2.0, PARAMS) == (True, None)
++    assert plan_action(CLOSE, -1, 100, 100, 102, 2.0, PARAMS) == (True, None)
++    assert plan_action(TRAIL, 1, 100, 103, 98, 0.0, PARAMS) == (False, None)
++
++
++def test_action_mask_matches_plan_action():
++    mask = action_mask(1, 100.0, 102.0, 98.0, 2.0, PARAMS)
++    assert mask.tolist() == [True, True, True, True]
++    mask = action_mask(1, 100.0, 100.5, 98.0, 2.0, PARAMS)
++    assert mask.tolist() == [True, True, False, True]  # 0.25 ATR profit: no BE, trail allowed
++    mask = action_mask(1, 100.0, 99.0, 98.0, 2.0, PARAMS)
++    assert mask.tolist() == [True, True, False, False]  # in loss: neither
++
++
++# ---------------------------------------------------------------------- features
++
++
++def test_features_are_finite_bounded_and_have_the_declared_size():
++    vec = build_features(1, 2000.0, 2010.0, 1995.0, 2030.0, 1.5, 7, [2000, 2004, 2010], PARAMS)
++    assert vec.shape == (OBS_DIM,)
++    assert np.isfinite(vec).all()
++    assert np.abs(vec).max() <= 2.0
++
++
++def test_features_are_direction_symmetric():
++    buy = build_features(1, 100.0, 102.0, 98.0, 104.0, 0.05, 3, [100.0, 101.0, 102.0], PARAMS)
++    sell = build_features(-1, 100.0, 98.0, 102.0, 96.0, 0.05, 3, [100.0, 99.0, 98.0], PARAMS)
++    # index 5 is the absolute volatility level (atr/price), which legitimately differs slightly
++    assert np.delete(buy, 5) == pytest.approx(np.delete(sell, 5))
++
++
++def test_features_survive_garbage_inputs():
++    vec = build_features(1, 100.0, float("nan"), 98.0, 104.0, 0.0, 3, [], PARAMS)
++    assert np.isfinite(vec).all()
++
++
++# ------------------------------------------------------------------ env mechanics
++
++
++def test_stop_loss_hit_gives_minus_one_r():
++    arrays = flat_arrays()
++    arrays["low"][11] = 97.0
++    env = buy_episode(arrays)
++    _, reward, done, info = env.step(HOLD)
++    assert done and info["reason"] == "stop_loss"
++    assert reward == pytest.approx(-1.0)
++
++
++def test_take_profit_hit_gives_rr_multiple():
++    arrays = flat_arrays()
++    arrays["high"][11] = 105.0
++    _, reward, done, info = buy_episode(arrays).step(HOLD)
++    assert done and info["reason"] == "take_profit"
++    assert reward == pytest.approx(2.0)
++
++
++def test_stop_wins_when_both_levels_are_touched_in_one_bar():
++    arrays = flat_arrays()
++    arrays["low"][11] = 97.0
++    arrays["high"][11] = 105.0
++    _, reward, _, info = buy_episode(arrays).step(HOLD)
++    assert info["reason"] == "stop_loss" and reward == pytest.approx(-1.0)
++
++
++def test_gap_through_the_stop_fills_at_the_open():
++    arrays = flat_arrays()
++    arrays["open"][11] = 96.0
++    arrays["low"][11] = 95.0
++    _, reward, _, info = buy_episode(arrays).step(HOLD)
++    assert info["reason"] == "stop_loss" and reward == pytest.approx(-2.0)
++
++
++def test_sell_side_mirrors_buy_side():
++    arrays = flat_arrays()
++    arrays["high"][11] = 103.0
++    _, reward, _, info = sell_episode(arrays).step(HOLD)
++    assert info["reason"] == "stop_loss" and reward == pytest.approx(-1.0)
++
++    arrays = flat_arrays()
++    arrays["low"][11] = 95.0
++    _, reward, _, info = sell_episode(arrays).step(HOLD)
++    assert info["reason"] == "take_profit" and reward == pytest.approx(2.0)
++
++
++def test_timeout_closes_at_market_and_charges_the_spread():
++    params = ManagementParams(**{**PARAMS.to_dict(), "spread_cost": 0.2})
++    env = buy_episode(flat_arrays(), params)
++    for _ in range(4):
++        _, reward, done, _ = env.step(HOLD)
++        assert not done and reward == 0.0
++    _, reward, done, info = env.step(HOLD)
++    assert done and info["reason"] == "timeout" and info["steps"] == 5
++    assert reward == pytest.approx(-0.2 / 2.0)
++
++
++def test_close_is_masked_on_the_entry_bar_and_pays_the_realised_r_afterwards():
++    arrays = flat_arrays()
++    arrays["close"][11] = 101.0
++    env = make_env(arrays)
++    obs, mask = env.reset(entry_idx=10, direction=1, sl_atr=1.0)
++    assert mask.tolist()[HOLD] and not mask[CLOSE]   # closing at step 0 would just cancel the trade
++
++    env.step(HOLD)
++    assert env.mask[CLOSE]
++    _, reward, done, info = env.step(CLOSE)
++    assert done and info["reason"] == "agent_close"
++    assert reward == pytest.approx(0.5)
++
++
++def test_breakeven_then_stop_out_locks_a_small_profit():
++    arrays = flat_arrays()
++    arrays["close"][11] = 102.0
++    arrays["high"][11] = 103.0
++    arrays["open"][12] = 102.0
++    arrays["low"][12] = 100.1            # trades through the new SL at 100.2
++    env = buy_episode(arrays)
++    env.step(HOLD)
++    _, reward, done, info = env.step(BREAKEVEN)
++    assert done and info["reason"] == "stop_loss"
++    # The decision is taken on bar 11, whose wide range lifts ATR(2) from 2 to (2+4)/2 = 3 (the
++    # live engine also uses the ATR at decision time). Breakeven = entry + 0.1*3 = 100.3, and
++    # the trade's initial risk is still 2 (ATR 2 at entry), so R = 0.3 / 2.
++    assert reward == pytest.approx(0.15)
++
++
++def test_step_after_done_is_an_error():
++    arrays = flat_arrays()
++    arrays["low"][11] = 97.0
++    env = buy_episode(arrays)
++    env.step(HOLD)
++    with pytest.raises(RuntimeError):
++        env.step(HOLD)
++
++
++def test_env_rejects_ranges_that_are_too_short():
++    arrays = flat_arrays(n=8)
++    bars = prepare_bars(arrays["open"], arrays["high"], arrays["low"], arrays["close"], 2)
++    with pytest.raises(ValueError):
++        TradeManagementEnv(bars, PARAMS)
++
++
++def test_prepare_bars_validates_input():
++    arrays = flat_arrays()
++    arrays["close"][5] = np.nan
++    with pytest.raises(ValueError):
++        prepare_bars(arrays["open"], arrays["high"], arrays["low"], arrays["close"], 2)
++    with pytest.raises(ValueError):
++        prepare_bars([1, 2], [1, 2], [1, 2], [1, 2, 3], 2)
++
++
++def test_params_validation():
++    with pytest.raises(ValueError):
++        ManagementParams(be_buffer_atr=0.6, be_min_profit_atr=0.5)
++    with pytest.raises(ValueError):
++        ManagementParams(sl_atr_min=3.0, sl_atr_max=1.0)
++    config = {"ppo_max_position_age": 1800, "risk_management_rr_ratio": 2.5}
++    params = ManagementParams.from_config(config, bar_seconds=60.0, spread_cost=0.3)
++    assert params.max_steps == 30 and params.rr_ratio == 2.5 and params.spread_cost == 0.3
++    assert ManagementParams.from_dict(params.to_dict()) == params
++
++
++# ------------------------------------------------------------------- evaluation
++
++
++def random_walk_bars(n=6000, seed=0):
++    rng = np.random.default_rng(seed)
++    close = 100.0 + np.cumsum(rng.normal(0, 1.0, n))
++    open_ = np.concatenate(([close[0]], close[:-1]))
++    high = np.maximum(open_, close) + np.abs(rng.normal(0, 0.3, n))
++    low = np.minimum(open_, close) - np.abs(rng.normal(0, 0.3, n))
++    return prepare_bars(open_, high, low, close, 14)
++
++
++EVAL_PARAMS = ManagementParams(max_steps=20, spread_cost=0.05)
++
++
++def test_hold_policy_cannot_beat_the_baselines_it_is_part_of():
++    bars = random_walk_bars()
++    report = evaluate_policy(bars, EVAL_PARAMS, lambda obs, mask: HOLD, 0, bars.n)
++    assert report["mean_diff_vs_hold_r"] == pytest.approx(0.0)
++    assert report["mean_diff_r"] <= 1e-12
++    assert report["n_episodes"] > 100
++
++
++def test_close_asap_policy_equals_the_close_after_one_baseline():
++    """Guards the information-free baseline: it must reproduce env.step exactly."""
++    bars = random_walk_bars()
++
++    def close_asap(obs, mask):
++        return CLOSE if mask[CLOSE] else HOLD
++
++    report = evaluate_policy(bars, EVAL_PARAMS, close_asap, 0, bars.n)
++    assert report["baselines"]["CLOSE_AFTER_1"] == pytest.approx(report["mean_policy_r"])
++    assert report["mean_diff_r"] <= 1e-12
++
++
++def test_evaluation_episodes_do_not_overlap_and_are_reproducible():
++    bars = random_walk_bars()
++    first = evaluate_policy(bars, EVAL_PARAMS, lambda o, m: HOLD, 0, bars.n, seed=5)
++    second = evaluate_policy(bars, EVAL_PARAMS, lambda o, m: HOLD, 0, bars.n, seed=5)
++    assert first == second
++    assert first["n_episodes"] <= (bars.n - 14) // (EVAL_PARAMS.max_steps + 2)
++    assert set(first["baselines"]) >= {"HOLD", "CLOSE_AFTER_1"}
++    assert all(f"CLOSE_AFTER_{k}" in first["baselines"] for k in FIXED_EXIT_STEPS if k < EVAL_PARAMS.max_steps)
++
++
++def test_bootstrap_interval_behaves():
++    rng = np.random.default_rng(0)
++    data = rng.normal(0.3, 1.0, 400)
++    low, high = paired_bootstrap_ci(data, seed=1)
++    assert low < data.mean() < high
++    small_low, small_high = paired_bootstrap_ci(data[:40], seed=1)
++    assert (small_high - small_low) > (high - low)
++    assert paired_bootstrap_ci(data, seed=1) == (low, high)
++    assert all(np.isnan(v) for v in paired_bootstrap_ci(np.array([])))
++
++
++def test_validation_gate_rules():
++    good = {"n_episodes": 300, "mean_diff_r": 0.12, "ci_low": 0.04, "best_baseline": "CLOSE_AFTER_2"}
++    assert validation_gate(good)[0] is True
++    assert validation_gate({**good, "n_episodes": 50})[0] is False
++    assert validation_gate({**good, "mean_diff_r": -0.01})[0] is False
++    noisy = validation_gate({**good, "ci_low": -0.02})
++    assert noisy[0] is False and "statistically" in noisy[1]
++    assert validation_gate({**good, "ci_low": -0.02}, require_ci=False)[0] is True
++    assert validation_gate({**good, "mean_diff_r": 0.12}, min_improvement=0.2)[0] is False
++    assert N_ACTIONS == 4
+diff --git a/tests/test_ppo_learning.py b/tests/test_ppo_learning.py
+new file mode 100644
+index 0000000..695962a
+--- /dev/null
++++ b/tests/test_ppo_learning.py
+@@ -0,0 +1,153 @@
++"""End-to-end checks that PPO really learns, and that the validation gate is not fooled by noise.
++
++The "structured" market is a strongly mean-reverting (Ornstein-Uhlenbeck) series: after a
++favourable move, a pullback is likely, so closing winners selectively has real value. The
++"noise" market is a pure random walk where no management rule can have an edge.
++"""
++
++import json
++
++import numpy as np
++import pytest
++
++import train_ppo_model
++from ppo_agent import PPOAgent, PPOTrainer
++
++CONFIG = {"ppo_max_position_age": 1800}   # 30 one-minute bars
++
++
++def make_bars(n, seed, theta, sigma=1.0, base=2000.0):
++    rng = np.random.default_rng(seed)
++    x = np.zeros(n)
++    for t in range(1, n):
++        x[t] = x[t - 1] - theta * x[t - 1] + sigma * rng.normal()
++    close = base + x
++    open_ = np.concatenate(([close[0]], close[:-1]))
++    high = np.maximum(open_, close) + np.abs(rng.normal(0, 0.4 * sigma, n))
++    low = np.minimum(open_, close) - np.abs(rng.normal(0, 0.4 * sigma, n))
++    return open_, high, low, close
++
++
++def train(theta, data_seed, train_seed):
++    open_, high, low, close = make_bars(40_000, data_seed, theta)
++    trainer = PPOTrainer(CONFIG)
++    report = trainer.train_from_bars(open_, high, low, close, bar_seconds=60.0, symbol="SYN",
++                                     spread_cost=0.1, seed=train_seed, total_timesteps=60_000)
++    return trainer, report
++
++
++@pytest.fixture(scope="module")
++def structured():
++    return train(theta=0.7, data_seed=3, train_seed=11)
++
++
++@pytest.fixture(scope="module")
++def noise():
++    return train(theta=0.0, data_seed=3, train_seed=11)
++
++
++def test_policy_beats_the_best_information_free_baseline_on_structured_data(structured):
++    _, report = structured
++    ev = report.evaluation
++    assert report.passed, report.reason
++    assert ev["n_episodes"] >= 300
++    # observed margin is about +0.17 R; require half of it so the test is not knife-edge
++    assert ev["mean_diff_r"] > 0.08
++    assert ev["ci_low"] > 0.0
++    assert ev["mean_policy_r"] > ev["best_baseline_r"]
++
++
++def test_learned_behaviour_is_management_not_cancelling_the_trade(structured):
++    _, report = structured
++    counts = report.evaluation["action_counts"]
++    total = sum(counts.values())
++    assert counts["HOLD"] > 0.1 * total, "policy never holds: it just closes everything"
++    assert counts["CLOSE"] > 0, "policy never closes: it learned nothing"
++    assert report.evaluation["exit_reasons"].get("agent_close", 0) < report.evaluation["n_episodes"]
++
++
++def test_training_actually_improved_on_the_untrained_network(structured):
++    trainer, _ = structured
++    history = [h for h in trainer.agent.training_history if np.isfinite(h["mean_episode_r"])]
++    first = np.mean([h["mean_episode_r"] for h in history[:3]])
++    last = np.mean([h["mean_episode_r"] for h in history[-3:]])
++    assert last > first + 0.1
++
++
++def test_gate_does_not_endorse_a_policy_trained_on_pure_noise(noise):
++    _, report = noise
++    ev = report.evaluation
++    # With nothing to learn, any apparent edge is noise. A genuine pass here would need an
++    # improvement far outside the sampling error, so this bound is not realisation-dependent.
++    assert ev["mean_diff_r"] < 0.25
++    if report.passed:
++        pytest.fail(f"gate endorsed a noise-trained policy: {report.reason}")
++
++
++def test_validated_model_loads_and_a_rejected_one_does_not(structured, noise, tmp_path):
++    good_path, bad_path = tmp_path / "good.pth", tmp_path / "bad.pth"
++    structured[0].agent.save_model(str(good_path))
++    noise[0].agent.save_model(str(bad_path))
++
++    assert PPOAgent({}).load_model(str(good_path)) is True
++    assert PPOAgent({}).load_model(str(bad_path)) is False
++    assert PPOAgent({"ppo_require_validation": False}).load_model(str(bad_path)) is True
++
++
++def test_training_is_reproducible_for_a_fixed_seed():
++    open_, high, low, close = make_bars(8_000, 9, 0.7)
++    runs = []
++    for _ in range(2):
++        trainer = PPOTrainer(CONFIG)
++        report = trainer.train_from_bars(open_, high, low, close, seed=5, spread_cost=0.1,
++                                         total_timesteps=4_096)
++        runs.append((report.evaluation["mean_policy_r"], report.final_train_mean_r))
++    assert runs[0] == runs[1]
++
++
++# ------------------------------------------------------------------------ CLI
++
++
++def write_csv(path, bars, header, sep):
++    open_, high, low, close = bars
++    lines = [sep.join(header)]
++    for row in zip(open_, high, low, close):
++        lines.append(sep.join(f"{v:.5f}" for v in row))
++    path.write_text("\n".join(lines), encoding="utf-8")
++
++
++def test_csv_loader_accepts_common_layouts(tmp_path):
++    bars = make_bars(50, 1, 0.5)
++    plain = tmp_path / "plain.csv"
++    write_csv(plain, bars, ["open", "high", "low", "close"], ",")
++    mt5 = tmp_path / "mt5.csv"
++    write_csv(mt5, bars, ["<OPEN>", "<HIGH>", "<LOW>", "<CLOSE>"], "\t")
++    semi = tmp_path / "semi.csv"
++    write_csv(semi, bars, ["Open", "High", "Low", "Close"], ";")
++
++    for path in (plain, mt5, semi):
++        frame = train_ppo_model.load_bars_csv(str(path))
++        assert list(frame.columns) == ["open", "high", "low", "close"] and len(frame) == 50
++        assert frame["close"].iloc[0] == pytest.approx(bars[3][0], abs=1e-4)
++
++    broken = tmp_path / "broken.csv"
++    broken.write_text("a,b\n1,2\n", encoding="utf-8")
++    with pytest.raises(ValueError, match="missing required columns"):
++        train_ppo_model.load_bars_csv(str(broken))
++
++
++def test_cli_trains_saves_and_reports_validation(tmp_path, capsys):
++    csv_path, model_path = tmp_path / "bars.csv", tmp_path / "model.pth"
++    write_csv(csv_path, make_bars(8_000, 2, 0.7), ["open", "high", "low", "close"], ",")
++
++    code = train_ppo_model.main([
++        "--csv", str(csv_path), "--out", str(model_path), "--symbol", "SYN", "--spread", "0.1",
++        "--max-age", "1800", "--timesteps", "2048",
++    ])
++
++    output = capsys.readouterr().out
++    assert code in (0, 2)                       # 0 = validated, 2 = trained but not validated
++    assert model_path.exists()
++    assert ("VALIDATED" in output) if code == 0 else ("NOT VALIDATED" in output)
++    summary = json.loads(output[output.index("{"):output.rindex("}") + 1])
++    assert summary["symbol"] == "SYN" and "evaluation" in summary
+diff --git a/tests/test_ppo_nn.py b/tests/test_ppo_nn.py
+new file mode 100644
+index 0000000..53f7b3c
+--- /dev/null
++++ b/tests/test_ppo_nn.py
+@@ -0,0 +1,143 @@
++import numpy as np
++import pytest
++
++from ppo_nn import (
++    MLP,
++    Adam,
++    clip_global_norm,
++    compute_gae,
++    masked_softmax,
++    policy_loss_and_grad,
++    value_loss_and_grad,
++)
++
++N_ACTIONS = 4
++
++
++def make_batch(rng, batch=12, obs_dim=5):
++    obs = rng.normal(size=(batch, obs_dim))
++    masks = rng.random((batch, N_ACTIONS)) > 0.3
++    masks[:, 0] = True  # HOLD is always valid, like in the real environment
++    actions = np.array([rng.choice(np.flatnonzero(m)) for m in masks])
++    adv = rng.normal(size=batch)
++    return obs, masks, actions, adv
++
++
++def numeric_grad(loss_fn, param, index, eps=1e-6):
++    original = param[index]
++    param[index] = original + eps
++    plus = loss_fn()
++    param[index] = original - eps
++    minus = loss_fn()
++    param[index] = original
++    return (plus - minus) / (2 * eps)
++
++
++def test_policy_gradient_matches_finite_differences():
++    rng = np.random.default_rng(0)
++    net = MLP([5, 8, 8, N_ACTIONS], rng, out_std=0.5)
++    obs, masks, actions, adv = make_batch(rng)
++    _, logp_all = masked_softmax(net.forward(obs), masks)
++    logp_old = logp_all[np.arange(len(obs)), actions] + rng.normal(0, 0.05, len(obs))
++
++    def loss_fn():
++        return policy_loss_and_grad(net, obs, masks, actions, logp_old, adv, 0.2, 0.02)[0]
++
++    _, grads, _ = policy_loss_and_grad(net, obs, masks, actions, logp_old, adv, 0.2, 0.02)
++    checked = 0
++    for param, grad in zip(net.params(), grads):
++        for flat in rng.choice(param.size, size=min(6, param.size), replace=False):
++            index = np.unravel_index(flat, param.shape)
++            numeric = numeric_grad(loss_fn, param, index)
++            assert grad[index] == pytest.approx(numeric, rel=1e-4, abs=1e-7)
++            checked += 1
++    assert checked > 20
++
++
++def test_policy_gradient_is_zero_for_clipped_samples():
++    rng = np.random.default_rng(1)
++    net = MLP([5, 8, N_ACTIONS], rng, out_std=0.5)
++    obs, masks, actions, _ = make_batch(rng, batch=6)
++    _, logp_all = masked_softmax(net.forward(obs), masks)
++    logp = logp_all[np.arange(6), actions]
++    adv = np.ones(6)          # positive advantage ...
++    logp_old = logp - 1.0     # ... and ratio e^1 >> 1 + eps: objective is clipped
++    _, grads, stats = policy_loss_and_grad(net, obs, masks, actions, logp_old, adv, 0.2, 0.0)
++
++    assert stats["clip_fraction"] == 1.0
++    assert all(np.allclose(g, 0.0) for g in grads)
++
++
++def test_value_gradient_matches_finite_differences():
++    rng = np.random.default_rng(2)
++    net = MLP([5, 8, 1], rng, out_std=1.0)
++    obs = rng.normal(size=(10, 5))
++    returns = rng.normal(size=10)
++
++    def loss_fn():
++        return value_loss_and_grad(net, obs, returns)[0]
++
++    _, grads = value_loss_and_grad(net, obs, returns)
++    for param, grad in zip(net.params(), grads):
++        for flat in rng.choice(param.size, size=min(5, param.size), replace=False):
++            index = np.unravel_index(flat, param.shape)
++            assert grad[index] == pytest.approx(numeric_grad(loss_fn, param, index), rel=1e-4, abs=1e-7)
++
++
++def test_masked_softmax_gives_zero_probability_to_invalid_actions():
++    logits = np.array([[5.0, 100.0, -3.0, 2.0]])
++    mask = np.array([[True, False, True, True]])
++    p, logp = masked_softmax(logits, mask)
++
++    assert p[0, 1] == 0.0
++    assert p.sum() == pytest.approx(1.0)
++    assert np.isfinite(logp).all()
++
++
++def test_gae_matches_hand_computation():
++    rewards = np.array([0.0, 0.0, 1.0])
++    values = np.array([0.5, 0.4, 0.3])
++    dones = np.array([0.0, 0.0, 1.0])
++    gamma, lam = 0.9, 0.8
++
++    adv, ret = compute_gae(rewards, values, dones, last_value=9.9, gamma=gamma, lam=lam)
++
++    delta2 = 1.0 - 0.3                       # terminal: no bootstrap, last_value ignored
++    delta1 = 0.0 + gamma * 0.3 - 0.4
++    delta0 = 0.0 + gamma * 0.4 - 0.5
++    a2 = delta2
++    a1 = delta1 + gamma * lam * a2
++    a0 = delta0 + gamma * lam * a1
++    assert adv == pytest.approx([a0, a1, a2])
++    assert ret == pytest.approx(adv + values)
++
++
++def test_gae_does_not_leak_across_episode_boundary():
++    rewards = np.array([0.0, 5.0, 0.0])
++    values = np.zeros(3)
++    dones = np.array([0.0, 1.0, 0.0])        # episode ends at t=1, new one starts at t=2
++
++    adv, _ = compute_gae(rewards, values, dones, last_value=0.0, gamma=1.0, lam=1.0)
++
++    assert adv[1] == pytest.approx(5.0)
++    assert adv[0] == pytest.approx(5.0)
++    assert adv[2] == pytest.approx(0.0)
++
++
++def test_adam_minimises_a_quadratic():
++    param = np.array([3.0, -2.0])
++    optimiser = Adam([param], lr=0.1)
++    for _ in range(400):
++        optimiser.step([2 * param])
++    assert np.abs(param).max() < 1e-2
++
++
++def test_clip_global_norm_scales_only_when_needed():
++    grads = [np.array([3.0, 4.0])]
++    norm = clip_global_norm(grads, 1.0)
++    assert norm == pytest.approx(5.0)
++    assert np.linalg.norm(grads[0]) == pytest.approx(1.0)
++
++    small = [np.array([0.3, 0.4])]
++    clip_global_norm(small, 1.0)
++    assert np.linalg.norm(small[0]) == pytest.approx(0.5)
+diff --git a/train_ppo_model.py b/train_ppo_model.py
+index d3ffe6b..cb8a3ba 100644
+--- a/train_ppo_model.py
++++ b/train_ppo_model.py
+@@ -77,6 +77,64 @@ def generate_synthetic_trades(num_trades: int = 1000, symbol: str = "GOLD") -> p
+     return pd.DataFrame(rows)
+ 
+ 
++def load_bars_csv(path: str) -> pd.DataFrame:
++    """Read OHLC bars from CSV (comma/semicolon/tab; MT5 export headers like <OPEN> work too)."""
++    frame = pd.read_csv(path, sep=None, engine="python")
++    frame.columns = [str(c).strip().strip("<>").lower() for c in frame.columns]
++    missing = [c for c in ("open", "high", "low", "close") if c not in frame.columns]
++    if missing:
++        raise ValueError(f"CSV is missing required columns: {', '.join(missing)}")
++    frame = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce").dropna()
++    if frame.empty:
++        raise ValueError("CSV contains no usable OHLC rows")
++    return frame.reset_index(drop=True)
++
++
++def main(argv: Optional[List[str]] = None) -> int:
++    """Train and validate a PPO position manager from a CSV of bars (no MT5/GUI needed).
++
++    Example:
++        python train_ppo_model.py --csv XAUUSD_M1.csv --bar-seconds 60 --spread 0.25 \\
++            --out models/ppo_agent.pth
++    """
++    import argparse
++    import json
++
++    from ppo_agent import PPOTrainer
++
++    parser = argparse.ArgumentParser(description=main.__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--csv", required=True, help="CSV with open,high,low,close columns")
++    parser.add_argument("--out", default="models/ppo_agent.pth")
++    parser.add_argument("--symbol", default="")
++    parser.add_argument("--bar-seconds", type=float, default=60.0, help="bar length (M1=60)")
++    parser.add_argument("--spread", type=float, default=0.0, help="round-trip cost in price units")
++    parser.add_argument("--timesteps", type=int, default=200_000)
++    parser.add_argument("--max-age", type=float, default=3600.0, help="position age limit, seconds")
++    parser.add_argument("--rr", type=float, default=3.0, help="risk:reward of simulated entries")
++    parser.add_argument("--sl-atr", type=float, default=1.75, help="typical SL distance in ATR")
++    parser.add_argument("--seed", type=int, default=7)
++    args = parser.parse_args(argv)
++
++    bars = load_bars_csv(args.csv)
++    config = {
++        "ppo_max_position_age": args.max_age,
++        "risk_management_rr_ratio": args.rr,
++        "ppo_train_sl_atr": args.sl_atr,
++        "ppo_train_timesteps": args.timesteps,
++    }
++    trainer = PPOTrainer(config)
++    report = trainer.train_from_bars(
++        bars["open"], bars["high"], bars["low"], bars["close"],
++        bar_seconds=args.bar_seconds, symbol=args.symbol, spread_cost=args.spread,
++        seed=args.seed, progress_cb=lambda frac, text: print(f"[{frac:5.1%}] {text}", flush=True),
++    )
++    trainer.agent.save_model(args.out)
++    print(json.dumps(report.to_dict(), indent=2, default=str))
++    print(f"\nModel saved to {args.out}")
++    print("VALIDATED" if report.passed else f"NOT VALIDATED: {report.reason}")
++    return 0 if report.passed else 2
++
++
+ if __name__ == "__main__":
+-    df = generate_synthetic_trades(200)
+-    print(f"Generated {len(df)} synthetic PPO training rows.")
++    raise SystemExit(main())

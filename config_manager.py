@@ -98,7 +98,14 @@ class ConfigManager:
         'ppo_model_path': 'models/ppo_agent.pth',
         'ppo_action_interval': 60,
         'ppo_max_position_age': 3600,
-        
+        # Real PPO (ppo_agent.py). Trained on market bars; see ppo_env.py for the rules.
+        'ppo_shadow_mode': True,        # True: decisions are logged only, never executed
+        'ppo_require_validation': True, # refuse models that did not beat the baselines held-out
+        'ppo_train_timeframe': 'M1',    # should match ppo_action_interval (60 s -> M1)
+        'ppo_train_bars': 60000,        # bars downloaded from MT5 for training
+        'ppo_train_timesteps': 200000,  # environment steps of PPO training
+        'ppo_train_sl_atr': 1.75,       # typical SL distance in ATR, for simulated entries
+
         # PPO Configuration (Legacy - kept for compatibility)
         'enable_ppo': False,
         'ppo_enabled': False,  # Alternative name

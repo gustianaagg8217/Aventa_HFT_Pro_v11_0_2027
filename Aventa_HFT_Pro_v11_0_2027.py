@@ -12341,7 +12341,7 @@ The data is used by the news filter system to avoid trading during high-impact n
                 messagebox.showerror("Error", error_msg)
         
         def train_ppo_model(self):
-            """Train PPO model using historical data and save to models/ppo_agent.pth"""
+            """Train PPO on simulated trades over MT5 bars; save to models/ppo_agent.pth (validated on held-out bars)"""
             try:
                 # Validate active bot
                 if not self.active_bot_id or self.active_bot_id not in self.bots:
@@ -12360,7 +12360,7 @@ The data is used by the news filter system to avoid trading during high-impact n
                 symbol = config['symbol']
 
                 self.log_ml_message(f"🤖 [{bot_id}] Starting PPO Model Training for {symbol}", "INFO")
-                self.log_ml_message("Training with historical trade data...", "INFO")
+                self.log_ml_message("Training PPO on simulated trades from MT5 bars...", "INFO")
 
                 # Reset progress
                 self.training_progress_var.set(0)
@@ -12369,107 +12369,113 @@ The data is used by the news filter system to avoid trading during high-impact n
                     try:
                         # Import PPO components
                         from ppo_agent import PPOTrainer
-                        from train_ppo_model import collect_historical_trades
                         from datetime import datetime
+                        import json
+                        import MetaTrader5 as mt5_data
+                        from config_manager import timeframe_to_minutes
 
-                        self.root.after(0, lambda: self.log_ml_message("📊 Collecting historical trade data...", "INFO"))
+                        # PPO is trained on market bars. The trade table cannot reconstruct
+                        # entries (trade_type is always CLOSE and duration is 0), so training
+                        # simulates trades on historical bars instead.
+                        timeframe_name = str(config.get('ppo_train_timeframe', 'M1'))
+                        bars_wanted = int(config.get('ppo_train_bars', 60000))
+                        bar_seconds = timeframe_to_minutes(timeframe_name) * 60.0
+                        self.root.after(0, lambda: self.log_ml_message(
+                            f"📊 Downloading up to {bars_wanted} {timeframe_name} bars for {symbol}...", "INFO"))
+                        self.root.after(0, lambda: self.training_progress_var.set(5))
+
+                        # initialize() is idempotent. Do not call shutdown() here: other running
+                        # bots in this process share the same MT5 connection.
+                        if not mt5_data.initialize():
+                            raise RuntimeError("MT5 initialization failed")
+                        rates = mt5_data.copy_rates_from_pos(
+                            symbol, self._get_mt5_timeframe_code(timeframe_name), 1, bars_wanted)
+                        symbol_info = mt5_data.symbol_info(symbol)
+                        spread_cost = (float(symbol_info.spread) * float(symbol_info.point)
+                                       if symbol_info else 0.0)
+
+                        min_bars = 5000
+                        if rates is None or len(rates) < min_bars:
+                            found = 0 if rates is None else len(rates)
+                            message = (
+                                f"PPO training needs at least {min_bars} {timeframe_name} bars of "
+                                f"{symbol}; MT5 returned {found}. Scroll the chart back (or raise the "
+                                "terminal's max bars) so more history is downloaded, then retry."
+                            )
+                            self.root.after(0, lambda: self.log_ml_message(message, "ERROR"))
+                            self.root.after(0, lambda: self.training_progress_var.set(0))
+                            self.root.after(0, lambda: messagebox.showerror("Training unavailable", message))
+                            return
+
+                        self.root.after(0, lambda: self.log_ml_message(
+                            f"✅ Downloaded {len(rates)} bars (spread cost {spread_cost:.5f})", "SUCCESS"))
                         self.root.after(0, lambda: self.training_progress_var.set(10))
 
-                        # Try to collect real historical trades first
-                        trades_df = collect_historical_trades(
-                            symbol,
-                            days=30,
-                            trade_db=self.trade_db,
-                            bot_id=bot_id,
-                        )
+                        last_logged_decile = [-1]
 
-                        if trades_df.empty or len(trades_df) < 50:
-                            message = (
-                                f"PPO training needs at least 50 completed {symbol} trades "
-                                f"for {bot_id} in the last 30 days; found {len(trades_df)}. "
-                                "Market candles used for ML training do not count as trades. "
-                                "No synthetic data was used."
-                            )
-                            self.root.after(0, lambda: self.log_ml_message(message, "ERROR"))
-                            self.root.after(0, lambda: self.training_progress_var.set(0))
-                            self.root.after(0, lambda: messagebox.showerror("Training unavailable", message))
-                            return
+                        def on_progress(fraction, text):
+                            self.root.after(0, lambda: self.training_progress_var.set(10 + 80 * fraction))
+                            decile = int(fraction * 10)
+                            if decile != last_logged_decile[0]:
+                                last_logged_decile[0] = decile
+                                self.root.after(0, lambda: self.log_ml_message(f"🧠 {text}", "INFO"))
 
-                        self.root.after(0, lambda: self.log_ml_message(f"✅ Collected {len(trades_df)} trades for training", "SUCCESS"))
-                        self.root.after(0, lambda: self.training_progress_var.set(30))
-
-                        # Initialize PPO trainer with bot config
-                        self.root.after(0, lambda: self.log_ml_message("🧠 Initializing PPO Trainer...", "INFO"))
                         trainer = PPOTrainer(config)
-                        self.root.after(0, lambda: self.training_progress_var.set(50))
-
-                        # Train the model
                         self.root.after(0, lambda: self.log_ml_message("🚀 Starting PPO training...", "INFO"))
                         start_time = datetime.now()
-
-                        if not trainer.train_from_historical_trades(trades_df):
-                            message = (
-                                "This build does not include a trained PPO optimization backend; "
-                                "no model was saved."
-                            )
-                            self.root.after(0, lambda: self.log_ml_message(message, "ERROR"))
-                            self.root.after(0, lambda: self.training_progress_var.set(0))
-                            self.root.after(0, lambda: messagebox.showerror("Training unavailable", message))
-                            return
-
+                        report = trainer.train_from_bars(
+                            rates['open'], rates['high'], rates['low'], rates['close'],
+                            bar_seconds=bar_seconds, symbol=symbol, spread_cost=spread_cost,
+                            progress_cb=on_progress)
                         training_time = datetime.now() - start_time
-                        self.root.after(0, lambda: self.training_progress_var.set(90))
+                        self.root.after(0, lambda: self.training_progress_var.set(92))
 
-                        # Create models directory if it doesn't exist
                         models_dir = "models"
-                        if not os.path.exists(models_dir):
-                            os.makedirs(models_dir)
-                            self.root.after(0, lambda: self.log_ml_message(f"📁 Created models directory: {models_dir}", "INFO"))
-
-                        # Save model to models/ppo_agent.pth
+                        os.makedirs(models_dir, exist_ok=True)
                         model_path = os.path.join(models_dir, "ppo_agent.pth")
-                        
-                        # Update agent's model path temporarily for saving
-                        original_path = trainer.agent.model_path
-                        trainer.agent.model_path = model_path
-                        if not trainer.agent.save_model():
+                        if not trainer.agent.save_model(model_path):
                             raise RuntimeError("PPO trainer did not save a trained model.")
-                        trainer.agent.model_path = original_path  # Restore original path
 
                         self.root.after(0, lambda: self.training_progress_var.set(100))
                         self.root.after(0, lambda: self.log_ml_message(f"💾 Model saved to: {model_path}", "SUCCESS"))
                         self.root.after(0, lambda: self.log_ml_message(f"⏱️ Training completed in {training_time}", "INFO"))
-                        self.root.after(0, lambda: self.log_ml_message("🎉 PPO Model Training Completed Successfully!", "SUCCESS"))
-
-                        # Update PPO model path in GUI
                         self.root.after(0, lambda: self.ppo_model_path_var.set(model_path))
 
-                        # Save training summary
+                        evaluation = report.evaluation
+                        level = "SUCCESS" if report.passed else "WARNING"
+                        self.root.after(0, lambda: self.log_ml_message(
+                            f"📊 Held-out check ({evaluation.get('n_episodes', 0)} simulated trades): "
+                            f"{report.reason}", level))
+
                         summary = {
                             'training_date': datetime.now().isoformat(),
-                            'symbol': symbol,
                             'bot_id': bot_id,
-                            'num_trades': len(trades_df),
-                            'training_time_seconds': training_time.total_seconds(),
                             'model_path': model_path,
-                            'data_source': 'real'
+                            'data_source': f'MT5 {timeframe_name} bars (simulated trades)',
+                            'training_time_seconds': training_time.total_seconds(),
+                            **report.to_dict(),
                         }
-
-                        import json
                         summary_path = os.path.join(models_dir, "ppo_training_summary.json")
                         with open(summary_path, 'w') as f:
                             json.dump(summary, f, indent=2, default=str)
-
                         self.root.after(0, lambda: self.log_ml_message(f"📊 Training summary saved to: {summary_path}", "INFO"))
 
-                        # Show success message
-                        self.root.after(0, lambda: messagebox.showinfo("Success",
-                            f"🤖 PPO Model Training Completed!\n\n"
-                            f"Bot: {bot_id}\n"
-                            f"Symbol: {symbol}\n"
-                            f"Trades: {len(trades_df)}\n"
-                            f"Model: {model_path}\n\n"
-                            f"Ready for position management!"))
+                        if report.passed:
+                            self.root.after(0, lambda: messagebox.showinfo(
+                                "PPO trained and validated",
+                                f"Bot: {bot_id}\nSymbol: {symbol}\nBars: {report.n_bars}\n"
+                                f"Model: {model_path}\n\n{report.reason}\n\n"
+                                "Shadow mode is ON by default: PPO decisions are only logged. "
+                                "Set ppo_shadow_mode to false in this bot's config to let PPO "
+                                "manage positions."))
+                        else:
+                            self.root.after(0, lambda: messagebox.showwarning(
+                                "PPO trained but NOT validated",
+                                f"The model was saved to {model_path} but will NOT be loaded by the "
+                                f"bot, because it did not prove itself on held-out data:\n\n"
+                                f"{report.reason}\n\n"
+                                "This is the safety check working, not an error. More data or a "
+                                "different timeframe may help."))
 
                     except Exception as e:
                         error_msg = str(e)

@@ -77,6 +77,64 @@ def generate_synthetic_trades(num_trades: int = 1000, symbol: str = "GOLD") -> p
     return pd.DataFrame(rows)
 
 
+def load_bars_csv(path: str) -> pd.DataFrame:
+    """Read OHLC bars from CSV (comma/semicolon/tab; MT5 export headers like <OPEN> work too)."""
+    frame = pd.read_csv(path, sep=None, engine="python")
+    frame.columns = [str(c).strip().strip("<>").lower() for c in frame.columns]
+    missing = [c for c in ("open", "high", "low", "close") if c not in frame.columns]
+    if missing:
+        raise ValueError(f"CSV is missing required columns: {', '.join(missing)}")
+    frame = frame[["open", "high", "low", "close"]].apply(pd.to_numeric, errors="coerce").dropna()
+    if frame.empty:
+        raise ValueError("CSV contains no usable OHLC rows")
+    return frame.reset_index(drop=True)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Train and validate a PPO position manager from a CSV of bars (no MT5/GUI needed).
+
+    Example:
+        python train_ppo_model.py --csv XAUUSD_M1.csv --bar-seconds 60 --spread 0.25 \\
+            --out models/ppo_agent.pth
+    """
+    import argparse
+    import json
+
+    from ppo_agent import PPOTrainer
+
+    parser = argparse.ArgumentParser(description=main.__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--csv", required=True, help="CSV with open,high,low,close columns")
+    parser.add_argument("--out", default="models/ppo_agent.pth")
+    parser.add_argument("--symbol", default="")
+    parser.add_argument("--bar-seconds", type=float, default=60.0, help="bar length (M1=60)")
+    parser.add_argument("--spread", type=float, default=0.0, help="round-trip cost in price units")
+    parser.add_argument("--timesteps", type=int, default=200_000)
+    parser.add_argument("--max-age", type=float, default=3600.0, help="position age limit, seconds")
+    parser.add_argument("--rr", type=float, default=3.0, help="risk:reward of simulated entries")
+    parser.add_argument("--sl-atr", type=float, default=1.75, help="typical SL distance in ATR")
+    parser.add_argument("--seed", type=int, default=7)
+    args = parser.parse_args(argv)
+
+    bars = load_bars_csv(args.csv)
+    config = {
+        "ppo_max_position_age": args.max_age,
+        "risk_management_rr_ratio": args.rr,
+        "ppo_train_sl_atr": args.sl_atr,
+        "ppo_train_timesteps": args.timesteps,
+    }
+    trainer = PPOTrainer(config)
+    report = trainer.train_from_bars(
+        bars["open"], bars["high"], bars["low"], bars["close"],
+        bar_seconds=args.bar_seconds, symbol=args.symbol, spread_cost=args.spread,
+        seed=args.seed, progress_cb=lambda frac, text: print(f"[{frac:5.1%}] {text}", flush=True),
+    )
+    trainer.agent.save_model(args.out)
+    print(json.dumps(report.to_dict(), indent=2, default=str))
+    print(f"\nModel saved to {args.out}")
+    print("VALIDATED" if report.passed else f"NOT VALIDATED: {report.reason}")
+    return 0 if report.passed else 2
+
+
 if __name__ == "__main__":
-    df = generate_synthetic_trades(200)
-    print(f"Generated {len(df)} synthetic PPO training rows.")
+    raise SystemExit(main())

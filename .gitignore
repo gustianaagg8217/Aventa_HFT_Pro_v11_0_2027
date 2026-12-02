@@ -47,3 +47,5 @@ LearnByHistory_Result.xlsx
 .idea/
 .DS_Store
 Thumbs.db
+
+*.patch

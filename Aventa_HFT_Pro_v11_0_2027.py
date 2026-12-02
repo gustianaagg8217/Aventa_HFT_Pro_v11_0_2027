@@ -13609,40 +13609,20 @@ if __name__ == "__main__":
                 logger.critical("Headless engine stopped: %s", validator.error_message)
                 raise SystemExit(1)
         else:
-            # Keep the existing desktop startup and activation flow unchanged.
-            try:
+            # Fail-closed: the app starts only if a licence check positively succeeds.
+            from license_gate import enforce_desktop_license
+
+            def _primary_license_check():
                 from license_validator import validate_license_or_exit
 
                 logger.info("🔐 ACTIVATING LICENSE VALIDATION")
-                print("\n" + "="*70)
-                print("🔐 ACTIVATING LICENSE VALIDATION")
-                print("="*70)
+                return validate_license_or_exit()
 
-                validate_license_or_exit()
-                logger.info("✅ License validation passed")
-
-            except ImportError:
-                logger.warning("⚠️ License validator not available, trying legacy check...")
-                print("⚠️ License validator not available, trying legacy check...")
-                try:
-                    if LICENSE_SYSTEM_AVAILABLE:
-                        if not enforce_license_on_startup():
-                            logger.warning("⚠️ License verification failed - continuing in demo mode")
-                            print("⚠️ License verification failed - continuing in demo mode")
-                    else:
-                        logger.warning("⚠️ License system not available - continuing in demo mode")
-                        print("⚠️ License system not available - continuing in demo mode")
-                except Exception as exc:
-                    logger.warning("⚠️ License fallback error: %s - continuing in demo mode", exc)
-                    print(f"⚠️ License fallback error: {exc} - continuing in demo mode")
-
-            except SystemExit:
-                logger.warning("⚠️ License validation exited early - continuing in demo mode")
-                print("⚠️ License validation exited early - continuing in demo mode")
-
-            except Exception as exc:
-                logger.warning("⚠️ License validation error: %s - continuing in demo mode", exc)
-                print(f"⚠️ License validation error: {exc} - continuing in demo mode")
+            enforce_desktop_license(
+                _primary_license_check,
+                enforce_license_on_startup if LICENSE_SYSTEM_AVAILABLE else None,
+                logger,
+            )
 
         logger.info("Starting application in %s mode", "headless" if HEADLESS_MODE else "desktop")
         print(f"\nStarting application in {'headless' if HEADLESS_MODE else 'desktop'} mode.\n")

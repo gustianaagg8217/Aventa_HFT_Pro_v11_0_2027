@@ -1246,14 +1246,16 @@ class HFTProGUI:
 
         def _build_tab_once(self, name, builder):
             if name in self._built_tabs:
-                return
+                return False
             builder()
             self._built_tabs.add(name)
+            return True
 
         def _build_lazy_tab(self, tab_id):
             tab = self._lazy_tab_builders.get(tab_id)
             if tab:
-                self._build_tab_once(*tab)
+                return self._build_tab_once(*tab)
+            return False
 
         def _show_warning(self, title=None, message=None, **options):
             """Keep warnings owned by the visible Trading Parameters window."""
@@ -8872,7 +8874,7 @@ class HFTProGUI:
             try:
                 selected_tab = event.widget.select()
                 tab_text = event.widget.tab(selected_tab, "text")
-                self._build_lazy_tab(selected_tab)
+                tab_was_built = self._build_lazy_tab(selected_tab)
 
                 if (
                     event.widget is self.manager_notebook
@@ -8880,9 +8882,10 @@ class HFTProGUI:
                 ):
                     utility_tab = self.utility_notebook.select()
                     utility_text = self.utility_notebook.tab(utility_tab, "text")
-                    self._build_lazy_tab(utility_tab)
+                    tab_was_built = self._build_lazy_tab(utility_tab) or tab_was_built
 
-                self._update_parameter_edit_lock()
+                if tab_was_built:
+                    self._update_parameter_edit_lock()
                 
                 # ✅ RESTORE ACTIVE BOT SELECTION (Persist across tab switches)
                 if self.active_bot_id and self.active_bot_id in self.bots:
@@ -8914,7 +8917,7 @@ class HFTProGUI:
                 if (
                     event.widget in (self.manager_notebook, self.utility_notebook)
                     or selected_tab == str(self.hybrid_engine_tab)
-                ):
+                ) and tab_was_built:
                     self._apply_trading_parameters_theme()
 
                 self.refresh_bot_manager_list()

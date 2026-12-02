@@ -340,6 +340,23 @@ class PPOTrainer:
         self.agent = PPOAgent(self.config, self.config.get("ppo_model_path", "models/ppo_agent.pth"))
         self.last_report: Optional[TrainingReport] = None
 
+    def save_training_model(self, path: Optional[str] = None) -> Path:
+        """Save validated policies as active; retain rejected policies as separate candidates."""
+        if self.last_report is None:
+            raise RuntimeError("Cannot save a PPO model before training and validation.")
+
+        target = Path(path or self.agent.model_path)
+        if self.last_report.passed:
+            destination = target
+        else:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            destination = target.with_name(
+                f"{target.stem}_rejected_{timestamp}{target.suffix}"
+            )
+
+        self.agent.save_model(str(destination))
+        return destination
+
     def train_from_historical_trades(self, trades_df: Any) -> bool:
         logger.error("PPO cannot be trained from the trade table (entries cannot be "
                      "reconstructed). Use PPOTrainer.train_from_bars with market bars.")

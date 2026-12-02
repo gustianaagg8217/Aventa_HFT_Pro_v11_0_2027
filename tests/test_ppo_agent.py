@@ -1,6 +1,7 @@
 import json
 import logging
 import pickle
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -249,6 +250,23 @@ def test_unvalidated_model_is_refused_unless_explicitly_allowed(trained, tmp_pat
 
     relaxed = PPOAgent({"ppo_require_validation": False})
     assert relaxed.load_model(str(path)) is True and relaxed.validated is False
+
+
+def test_rejected_training_saves_candidate_without_replacing_active_model(tmp_path):
+    target = tmp_path / "ppo_agent.pth"
+    target.write_bytes(b"previous validated model")
+    trainer = PPOTrainer({})
+    trainer.agent = make_agent(HOLD, validated=False)
+    trainer.last_report = SimpleNamespace(passed=False)
+
+    candidate = trainer.save_training_model(str(target))
+
+    assert candidate != target
+    assert candidate.exists()
+    assert target.read_bytes() == b"previous validated model"
+    with np.load(candidate, allow_pickle=False) as data:
+        meta = json.loads(bytes(data["meta"]).decode("utf-8"))
+    assert meta["validated"] is False
 
 
 def test_old_pickle_models_and_garbage_files_are_rejected_not_executed(tmp_path):

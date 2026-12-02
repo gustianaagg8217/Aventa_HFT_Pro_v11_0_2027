@@ -1124,6 +1124,8 @@ class HFTProGUI:
                 'balance': deque(maxlen=300),
             }
             self.bot_chart_data = {}  # Store chart data per-bot: {bot_id: chart_data_dict}
+            self._dashboard_candle_fetch_lock = threading.Lock()
+            self._dashboard_candle_refresh_id = None
             
             # Performance display variables
             self.perf_vars = {
@@ -2698,8 +2700,228 @@ class HFTProGUI:
                 tab,
                 text="Open Bot Manager",
                 command=lambda: self.notebook.select(self.bot_manager_tab),
-            ).grid(row=4, column=0, sticky=tk.W, padx=4, pady=(12, 0))
+            ).grid(row=5, column=0, sticky=tk.W, padx=4, pady=(12, 0))
+
+            market_chart = ttk.LabelFrame(
+                tab,
+                text="Market Candlestick",
+                padding=10,
+                style="Dashboard.TLabelframe",
+            )
+            market_chart.grid(
+                row=4,
+                column=0,
+                sticky="ew",
+                padx=4,
+                pady=(12, 4),
+            )
+            self.dashboard_candle_status_var = tk.StringVar(
+                master=self.root,
+                value="Waiting for MT5 candle data...",
+            )
+            ttk.Label(
+                market_chart,
+                textvariable=self.dashboard_candle_status_var,
+                style="Muted.TLabel",
+            ).pack(anchor=tk.W, pady=(0, 6))
+            self.dashboard_candle_container = ttk.Frame(market_chart)
+            self.dashboard_candle_container.pack(fill=tk.BOTH, expand=True)
+            self.init_dashboard_candlestick_chart()
+            self.root.after(500, self._request_dashboard_candles)
             self.refresh_dashboard_state()
+
+        def init_dashboard_candlestick_chart(self):
+            try:
+                from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+                from matplotlib.figure import Figure
+
+                self.dashboard_candle_figure = Figure(
+                    figsize=(10, 4),
+                    dpi=90,
+                    facecolor="#111820",
+                )
+                self.dashboard_candle_ax = self.dashboard_candle_figure.add_subplot(
+                    111,
+                    facecolor="#0B0F14",
+                )
+                self.dashboard_candle_ax.set_title(
+                    "Waiting for market data",
+                    color="#F3F2E6",
+                )
+                self.dashboard_candle_ax.tick_params(colors="#F3F2E6")
+                self.dashboard_candle_ax.grid(
+                    True,
+                    alpha=0.2,
+                    color="#63B3B7",
+                )
+                self.dashboard_candle_canvas = FigureCanvasTkAgg(
+                    self.dashboard_candle_figure,
+                    master=self.dashboard_candle_container,
+                )
+                self.dashboard_candle_canvas.draw()
+                self.dashboard_candle_canvas.get_tk_widget().pack(
+                    fill=tk.BOTH,
+                    expand=True,
+                )
+            except Exception as exc:
+                self.dashboard_candle_ax = None
+                self.dashboard_candle_status_var.set(
+                    f"Candlestick chart unavailable: {exc}"
+                )
+                self.log_message(f"Candlestick chart init error: {exc}", "ERROR")
+
+        def _schedule_dashboard_candle_refresh(self, delay_ms=10000):
+            if self._dashboard_candle_refresh_id is not None:
+                return
+            try:
+                self._dashboard_candle_refresh_id = self.root.after(
+                    delay_ms,
+                    self._run_scheduled_dashboard_candle_refresh,
+                )
+            except tk.TclError:
+                self._dashboard_candle_refresh_id = None
+
+        def _run_scheduled_dashboard_candle_refresh(self):
+            self._dashboard_candle_refresh_id = None
+            self._request_dashboard_candles()
+
+        def _request_dashboard_candles(self):
+            if self._dashboard_candle_refresh_id is not None:
+                try:
+                    self.root.after_cancel(self._dashboard_candle_refresh_id)
+                except tk.TclError:
+                    pass
+                self._dashboard_candle_refresh_id = None
+            if self.dashboard_candle_ax is None:
+                return
+
+            bot = self.bots.get(self.active_bot_id or "")
+            config = bot.get("config", {}) if bot else {}
+            symbol = str(config.get("symbol", "")).strip()
+            timeframe = str(config.get("timeframe", "M5")).strip().upper()
+            if not symbol:
+                self.dashboard_candle_status_var.set(
+                    "Select a bot with a configured symbol to view candles."
+                )
+                self._schedule_dashboard_candle_refresh()
+                return
+
+            if not self._dashboard_candle_fetch_lock.acquire(blocking=False):
+                self._schedule_dashboard_candle_refresh()
+                return
+
+            def fetch_candles():
+                candles = []
+                error = None
+                try:
+                    timeframe_code = self._get_mt5_timeframe_code(timeframe)
+                    rates = mt5.copy_rates_from_pos(symbol, timeframe_code, 0, 100)
+                    if rates is None or len(rates) == 0:
+                        error = f"No MT5 candle data for {symbol} ({timeframe})."
+                    else:
+                        candles = [
+                            (
+                                int(rate["time"]),
+                                float(rate["open"]),
+                                float(rate["high"]),
+                                float(rate["low"]),
+                                float(rate["close"]),
+                            )
+                            for rate in rates
+                        ]
+                except Exception as exc:
+                    error = str(exc)
+                finally:
+                    self._dashboard_candle_fetch_lock.release()
+
+                try:
+                    self.root.after(
+                        0,
+                        self._render_dashboard_candles,
+                        symbol,
+                        timeframe,
+                        candles,
+                        error,
+                    )
+                except tk.TclError:
+                    return
+
+            worker = threading.Thread(
+                target=fetch_candles,
+                daemon=True,
+                name="DashboardCandlestickFetch",
+            )
+            try:
+                worker.start()
+            except RuntimeError as exc:
+                self._dashboard_candle_fetch_lock.release()
+                self.dashboard_candle_status_var.set(
+                    f"Could not start candle-data worker: {exc}"
+                )
+                self.log_message(f"Candlestick worker start error: {exc}", "ERROR")
+            self._schedule_dashboard_candle_refresh()
+
+        def _render_dashboard_candles(self, symbol, timeframe, candles, error=None):
+            bot = self.bots.get(self.active_bot_id or "")
+            config = bot.get("config", {}) if bot else {}
+            if (
+                config.get("symbol") != symbol
+                or str(config.get("timeframe", "M5")).strip().upper() != timeframe
+            ):
+                return
+            if error:
+                self.dashboard_candle_status_var.set(error)
+                return
+            if not candles:
+                self.dashboard_candle_status_var.set(
+                    f"No candles available for {symbol} ({timeframe})."
+                )
+                return
+
+            ax = self.dashboard_candle_ax
+            ax.clear()
+            ax.set_facecolor("#0B0F14")
+            ax.set_title(f"{symbol} · {timeframe} · last {len(candles)} candles", color="#F3F2E6")
+            ax.set_ylabel("Price", color="#F3F2E6")
+            ax.tick_params(colors="#F3F2E6")
+            ax.grid(True, alpha=0.2, color="#63B3B7")
+            for spine in ax.spines.values():
+                spine.set_color("#515862")
+
+            for index, (_, open_, high, low, close) in enumerate(candles):
+                color = "#35C98A" if close >= open_ else "#F16B75"
+                ax.vlines(index, low, high, color=color, linewidth=1)
+                ax.bar(
+                    index,
+                    max(abs(close - open_), 1e-10),
+                    bottom=min(open_, close),
+                    width=0.65,
+                    color=color,
+                    edgecolor=color,
+                )
+
+            tick_count = min(6, len(candles))
+            tick_positions = np.linspace(
+                0,
+                len(candles) - 1,
+                num=tick_count,
+                dtype=int,
+            )
+            ax.set_xticks(tick_positions)
+            ax.set_xticklabels(
+                [
+                    datetime.fromtimestamp(candles[index][0]).strftime("%m-%d %H:%M")
+                    for index in tick_positions
+                ],
+                rotation=20,
+                ha="right",
+                color="#F3F2E6",
+            )
+            ax.set_xlim(-1, len(candles))
+            self.dashboard_candle_status_var.set(
+                f"Updated {datetime.fromtimestamp(candles[-1][0]).strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+            self.dashboard_candle_canvas.draw_idle()
 
         def build_dashboard_report_tab(self, parent, fields, variables):
             parent.columnconfigure(1, weight=1)
@@ -3634,6 +3856,8 @@ class HFTProGUI:
             self.bot_listbox.activate(index)
             self.on_bot_selected(event)
             self.update_dashboard_market_metrics()
+            if hasattr(self, "dashboard_candle_ax"):
+                self._request_dashboard_candles()
 
         def build_pc_performance_tab(self):
             """Build system performance cards in the reference dashboard style."""
@@ -4415,6 +4639,16 @@ class HFTProGUI:
                 chart_frame = ttk.LabelFrame(main_container, text="📈 Equity Curve", padding=10)
                 chart_frame.pack(fill=tk.BOTH, expand=True)
 
+                self.equity_chart_status_var = tk.StringVar(
+                    master=self.root,
+                    value="Start a bot to collect live equity data.",
+                )
+                ttk.Label(
+                    chart_frame,
+                    textvariable=self.equity_chart_status_var,
+                    style="Muted.TLabel",
+                ).pack(anchor=tk.W, pady=(0, 6))
+
                 # Chart container
                 self.chart_container = ttk.Frame(chart_frame)
                 self.chart_container.pack(fill=tk.BOTH, expand=True)
@@ -4482,6 +4716,8 @@ class HFTProGUI:
                 self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
 
             except Exception as e: 
+                if hasattr(self, "equity_chart_status_var"):
+                    self.equity_chart_status_var.set(f"Equity chart unavailable: {e}")
                 self.log_message(f"Chart init error: {e}", "ERROR")
 
         def update_equity_chart(self):
@@ -4515,6 +4751,9 @@ class HFTProGUI:
                 # Update lines
                 self.equity_line.set_data(range(len(valid_equity)), valid_equity)
                 self.balance_line.set_data(range(len(valid_balance)), valid_balance)
+                self.equity_chart_status_var.set(
+                    f"{self.active_bot_id or 'Active bot'} · {len(valid_equity)} live samples"
+                )
 
                 # Auto-scale
                 self.ax.relim()
@@ -4537,9 +4776,171 @@ class HFTProGUI:
                     self.bot_chart_data[self.active_bot_id]['timestamps'].clear()
                     self.bot_chart_data[self.active_bot_id]['equity'].clear()
                     self.bot_chart_data[self.active_bot_id]['balance'].clear()
+                if (
+                    self.ax is not None
+                    and self.canvas is not None
+                    and hasattr(self, "equity_line")
+                ):
+                    self.equity_line.set_data([], [])
+                    self.balance_line.set_data([], [])
+                    self.ax.relim()
+                    self.ax.autoscale_view()
+                    self.canvas.draw_idle()
+                if hasattr(self, "equity_chart_status_var"):
+                    self.equity_chart_status_var.set(
+                        f"Equity history reset for {self.active_bot_id or 'active bot'}."
+                    )
                 self.log_message(f"✓ Chart data reset for {self.active_bot_id}", "INFO")
             except Exception as e: 
                 self.log_message(f"Chart reset error: {e}", "ERROR")
+
+        def init_ppo_evaluation_chart(self):
+            try:
+                from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+                from matplotlib.figure import Figure
+
+                self.ppo_eval_figure = Figure(
+                    figsize=(13.5, 4.5),
+                    dpi=90,
+                    facecolor="#111820",
+                )
+                self.ppo_eval_axes = self.ppo_eval_figure.subplots(1, 3)
+                self.ppo_eval_canvas = FigureCanvasTkAgg(
+                    self.ppo_eval_figure,
+                    master=self.ppo_eval_chart_container,
+                )
+                self.ppo_eval_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+            except Exception as exc:
+                self.ppo_eval_axes = None
+                self.ppo_eval_chart_status_var.set(
+                    f"PPO evaluation chart unavailable: {exc}"
+                )
+                self.log_message(f"PPO evaluation chart init error: {exc}", "ERROR")
+                return
+
+            summary_path = APP_DIR / "models" / "ppo_training_summary.json"
+            if not summary_path.exists():
+                return
+            try:
+                with open(summary_path, "r", encoding="utf-8") as summary_file:
+                    self.update_ppo_evaluation_chart(json.load(summary_file))
+            except (OSError, ValueError) as exc:
+                self.log_message(f"Could not load PPO training summary: {exc}", "WARNING")
+
+        def update_ppo_evaluation_chart(self, report):
+            axes = getattr(self, "ppo_eval_axes", None)
+            evaluation = report.get("evaluation") if isinstance(report, dict) else None
+            if axes is None or not isinstance(evaluation, dict):
+                return
+
+            try:
+                policy_return = float(evaluation["mean_policy_r"])
+                baselines = {
+                    str(name): float(value)
+                    for name, value in evaluation.get("baselines", {}).items()
+                    if np.isfinite(float(value))
+                }
+                best_baseline = str(evaluation.get("best_baseline", ""))
+                labels = ["PPO"] + list(baselines)
+                returns = [policy_return] + list(baselines.values())
+                passed = bool(report.get("passed", False))
+                colors = [
+                    "#35C98A" if passed else "#F16B75",
+                    *[
+                        "#F4B942" if name == best_baseline else "#64748B"
+                        for name in baselines
+                    ],
+                ]
+
+                training_ax, returns_ax, difference_ax = axes
+                training_ax.clear()
+                training_ax.set_facecolor("#0B0F14")
+                training_history = report.get("training_history", [])
+                training_steps = [
+                    int(item["timesteps"])
+                    for item in training_history
+                    if "timesteps" in item
+                    and "mean_episode_r" in item
+                    and np.isfinite(float(item["mean_episode_r"]))
+                ]
+                training_returns = [
+                    float(item["mean_episode_r"])
+                    for item in training_history
+                    if "timesteps" in item
+                    and "mean_episode_r" in item
+                    and np.isfinite(float(item["mean_episode_r"]))
+                ]
+                if training_steps:
+                    training_ax.plot(
+                        training_steps,
+                        training_returns,
+                        color="#63B3B7",
+                        linewidth=1.5,
+                    )
+                    training_ax.set_xlabel("Training timesteps", color="#F3F2E6")
+                    training_ax.set_ylabel("Mean episode R", color="#F3F2E6")
+                else:
+                    training_ax.text(
+                        0.5,
+                        0.5,
+                        "No saved training curve",
+                        ha="center",
+                        va="center",
+                        color="#AAB1BB",
+                        transform=training_ax.transAxes,
+                    )
+                training_ax.set_title("Training reward", color="#F3F2E6")
+                training_ax.tick_params(colors="#F3F2E6")
+                training_ax.grid(alpha=0.2, color="#63B3B7")
+
+                returns_ax.clear()
+                returns_ax.set_facecolor("#0B0F14")
+                returns_ax.barh(labels, returns, color=colors)
+                returns_ax.invert_yaxis()
+                returns_ax.axvline(0, color="#F3F2E6", linewidth=0.8, alpha=0.7)
+                returns_ax.set_title("Held-out return by policy", color="#F3F2E6")
+                returns_ax.set_xlabel("R per trade", color="#F3F2E6")
+                returns_ax.tick_params(colors="#F3F2E6")
+                returns_ax.grid(axis="x", alpha=0.2, color="#63B3B7")
+
+                difference_ax.clear()
+                difference_ax.set_facecolor("#0B0F14")
+                difference = float(evaluation["mean_diff_r"])
+                ci_low = float(evaluation["ci_low"])
+                ci_high = float(evaluation["ci_high"])
+                error = np.array([[
+                    max(0.0, difference - ci_low),
+                ], [
+                    max(0.0, ci_high - difference),
+                ]])
+                difference_ax.errorbar(
+                    [difference],
+                    [0],
+                    xerr=error,
+                    fmt="o",
+                    color="#35C98A" if passed else "#F16B75",
+                    capsize=6,
+                )
+                difference_ax.axvline(0, color="#F3F2E6", linewidth=0.8, alpha=0.7)
+                difference_ax.set_yticks([0], ["PPO − best baseline"])
+                difference_ax.set_ylim(-1, 1)
+                difference_ax.set_title("Paired difference (95% CI)", color="#F3F2E6")
+                difference_ax.set_xlabel("R per trade", color="#F3F2E6")
+                difference_ax.tick_params(colors="#F3F2E6")
+                difference_ax.grid(axis="x", alpha=0.2, color="#63B3B7")
+                self.ppo_eval_figure.tight_layout()
+                self.ppo_eval_canvas.draw_idle()
+                status = "VALIDATED" if passed else "NOT VALIDATED"
+                reason = str(report.get("reason", ""))
+                episodes = int(evaluation.get("n_episodes", 0))
+                self.ppo_eval_chart_status_var.set(
+                    f"{status} · {episodes} held-out episodes · {reason}"
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                self.ppo_eval_chart_status_var.set(
+                    f"PPO evaluation chart data is incomplete: {exc}"
+                )
+                self.log_message(f"Invalid PPO chart data: {exc}", "WARNING")
 
         def _request_performance_metrics(self, bot_id, engine):
             with self._performance_refresh_lock:
@@ -6850,6 +7251,8 @@ class HFTProGUI:
                     }
                 # Switch to this bot's chart data
                 self.chart_data = self.bot_chart_data[bot_id]
+                if hasattr(self, "dashboard_candle_ax"):
+                    self._request_dashboard_candles()
             except Exception as e:
                 self.log_message(f"❌ Error loading bot: {e}", "ERROR")
 
@@ -9898,6 +10301,25 @@ This is a test message from Aventa HFT Pro 2026"""
                 ttk.Label(ppo_controls2, text="Max Position Age (sec):", font=('Segoe UI', 9)).pack(side=tk.LEFT, padx=(20, 5))
                 ttk.Entry(ppo_controls2, textvariable=self.ppo_max_position_age_var, width=10).pack(side=tk.LEFT, padx=5)
 
+                self.ppo_eval_chart_frame = ttk.LabelFrame(
+                    main_container,
+                    text="PPO Held-out Evaluation",
+                    padding=10,
+                )
+                self.ppo_eval_chart_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+                self.ppo_eval_chart_status_var = tk.StringVar(
+                    master=self.root,
+                    value="Train PPO to view held-out policy performance.",
+                )
+                ttk.Label(
+                    self.ppo_eval_chart_frame,
+                    textvariable=self.ppo_eval_chart_status_var,
+                    style="Muted.TLabel",
+                ).pack(anchor=tk.W, pady=(0, 6))
+                self.ppo_eval_chart_container = ttk.Frame(self.ppo_eval_chart_frame)
+                self.ppo_eval_chart_container.pack(fill=tk.BOTH, expand=True)
+                self.init_ppo_evaluation_chart()
+
                 # === MODEL STATUS ===
                 status_frame = ttk.LabelFrame(main_container, text="📊 Model Status", padding=10)
                 status_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
@@ -12435,14 +12857,16 @@ The data is used by the news filter system to avoid trading during high-impact n
 
                         models_dir = "models"
                         os.makedirs(models_dir, exist_ok=True)
-                        model_path = os.path.join(models_dir, "ppo_agent.pth")
-                        if not trainer.agent.save_model(model_path):
-                            raise RuntimeError("PPO trainer did not save a trained model.")
+                        model_path = str(trainer.save_training_model())
 
                         self.root.after(0, lambda: self.training_progress_var.set(100))
-                        self.root.after(0, lambda: self.log_ml_message(f"💾 Model saved to: {model_path}", "SUCCESS"))
+                        save_status = "Validated PPO model saved" if report.passed else "Rejected PPO candidate saved"
+                        save_level = "SUCCESS" if report.passed else "WARNING"
+                        self.root.after(0, lambda: self.log_ml_message(
+                            f"💾 {save_status}: {model_path}", save_level))
                         self.root.after(0, lambda: self.log_ml_message(f"⏱️ Training completed in {training_time}", "INFO"))
-                        self.root.after(0, lambda: self.ppo_model_path_var.set(model_path))
+                        if report.passed:
+                            self.root.after(0, lambda: self.ppo_model_path_var.set(model_path))
 
                         evaluation = report.evaluation
                         level = "SUCCESS" if report.passed else "WARNING"
@@ -12454,13 +12878,16 @@ The data is used by the news filter system to avoid trading during high-impact n
                             'training_date': datetime.now().isoformat(),
                             'bot_id': bot_id,
                             'model_path': model_path,
+                            'active_model_path': trainer.agent.model_path,
                             'data_source': f'MT5 {timeframe_name} bars (simulated trades)',
                             'training_time_seconds': training_time.total_seconds(),
+                            'training_history': trainer.agent.training_history[-500:],
                             **report.to_dict(),
                         }
                         summary_path = os.path.join(models_dir, "ppo_training_summary.json")
                         with open(summary_path, 'w') as f:
                             json.dump(summary, f, indent=2, default=str)
+                        self.root.after(0, self.update_ppo_evaluation_chart, summary)
                         self.root.after(0, lambda: self.log_ml_message(f"📊 Training summary saved to: {summary_path}", "INFO"))
 
                         if report.passed:
@@ -12474,8 +12901,9 @@ The data is used by the news filter system to avoid trading during high-impact n
                         else:
                             self.root.after(0, lambda: messagebox.showwarning(
                                 "PPO trained but NOT validated",
-                                f"The model was saved to {model_path} but will NOT be loaded by the "
-                                f"bot, because it did not prove itself on held-out data:\n\n"
+                                f"The rejected candidate was saved separately to {model_path}. "
+                                f"The active model at {trainer.agent.model_path} was left unchanged.\n\n"
+                                f"It did not prove itself on held-out data:\n\n"
                                 f"{report.reason}\n\n"
                                 "This is the safety check working, not an error. More data or a "
                                 "different timeframe may help."))
